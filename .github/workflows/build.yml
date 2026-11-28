@@ -1,0 +1,50 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack bundle
+        run: |
+          if [ -f bundle.txt ]; then
+            python3 tools/apply_bundle.py bundle.txt
+            git rm -f bundle.txt
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add -A
+            git commit -m "Apply bundle"
+            git push
+          else
+            echo "No bundle.txt, skipping"
+          fi
+
+      - uses: actions/setup-java@v4
+        if: ${{ hashFiles('settings.gradle*') != '' }}
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: ${{ hashFiles('settings.gradle*') != '' }}
+        with:
+          gradle-version: 8.7
+
+      - name: Build debug APK
+        if: ${{ hashFiles('settings.gradle*') != '' }}
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ hashFiles('settings.gradle*') != '' }}
+        with:
+          name: macrofish-apk
+          path: app/build/outputs/apk/debug/*.apk
