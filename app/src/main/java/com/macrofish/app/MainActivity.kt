@@ -48,7 +48,7 @@ class MainActivity : Activity() {
     private fun route() {
         when {
             !prefs.getBoolean("unlocked", false) -> showKey()
-            !a11yEnabled() -> showSetup()
+            !overlayOk() || !a11yEnabled() -> showSetup()
             !autoStarted -> {
                 autoStarted = true
                 startCapture()
@@ -56,6 +56,8 @@ class MainActivity : Activity() {
             else -> showReady()
         }
     }
+
+    private fun overlayOk(): Boolean = Settings.canDrawOverlays(this)
 
     private fun a11yEnabled(): Boolean {
         if (MacroService.instance != null) return true
@@ -160,15 +162,19 @@ class MainActivity : Activity() {
     }
 
     private fun showSetup() {
+        val a11y = a11yEnabled()
+        val overlay = Settings.canDrawOverlays(this)
+        val ok = "✅ "
+        val no = "❌ "
         show(
-            tv("Осталось включить одну вещь", 24f, true),
+            tv("Осталось включить две вещи", 24f, true),
             tv(
                 "МакроФиш полностью работает на вашем устройстве. Ему даже не нужен интернет, " +
                     "поэтому можете не бояться.",
                 16f
             ),
             tv(
-                "1) Откройте «Специальные возможности», найдите МакроФиш и включите его. " +
+                (if (a11y) ok else no) + "1) Специальные возможности: найдите МакроФиш и включите его. " +
                     "Так макрос сможет нажимать на экран и узнавать, что открыт Roblox.",
                 16f
             ),
@@ -183,6 +189,16 @@ class MainActivity : Activity() {
             button("Открыть «О приложении»", Color.parseColor("#33506E")) {
                 startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+            },
+            tv(
+                (if (overlay) ok else no) + "2) Поверх других приложений: включите для МакроФиш. " +
+                    "Так меню будет видно над игрой.",
+                16f
+            ),
+            button("Открыть «Поверх других приложений»", Color.parseColor("#2E7D32")) {
+                startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
                 )
             },
             tv(

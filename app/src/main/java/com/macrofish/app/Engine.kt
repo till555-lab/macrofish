@@ -109,20 +109,12 @@ class Engine(private val svc: MacroService) {
     private fun castPoint(proj: ProjectionService) =
         floatArrayOf(proj.w * 0.811f + jit(8), proj.h * 0.698f + jit(8))
 
+    /** One long press with a random length from 1.000 to 3.000 seconds (any millisecond). */
+    /** One long press on the cast button: 1.000 to 3.000 s, random down to the millisecond. */
     private fun cast(proj: ProjectionService) {
         val p = castPoint(proj)
-        svc.holdDown(p[0], p[1])
-        val t0 = now()
-        while (alive()) {
-            nap(40)
-            val el = now() - t0
-            if (el > 700) {
-                val full = proj.withFrame { Vision.powerFull(it) } ?: false
-                if (full) break
-            }
-            if (el > 2600) break
-        }
-        svc.holdUp()
+        val dur = 1000L + rnd.nextInt(2001)
+        svc.tap(p[0], p[1], dur)
         pause(700, 1000)
     }
 

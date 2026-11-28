@@ -9,8 +9,10 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -19,6 +21,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,8 +31,8 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * Accessibility service: draws the floating menu, taps/holds the screen
- * and tells the engine which app is on screen.
+ * Accessibility service: draws the floating menu (below the system shade),
+ * taps/holds the screen and tells the engine which app is on screen.
  */
 class MacroService : AccessibilityService() {
 
@@ -37,6 +40,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
+        const val VERSION = "0.1.1-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -47,16 +51,16 @@ class MacroService : AccessibilityService() {
     @Volatile
     private var lastPkg: String? = null
 
-    private var bubble: TextView? = null
+    private var bubble: View? = null
     private var panel: View? = null
     private var stopBar: TextView? = null
     private var catcher: View? = null
+    private var holdMark: View? = null
     private var editMode = false
 
-    // ---- touch hold chain (main thread only) ----
-    private var holdStroke: GestureDescription.StrokeDescription? = null
+    // ---- touch hold (main thread only): a series of short presses ----
     private var holdWanted = false
-    private var holdBusy = false
+    private var pulsing = false
     private var hx = 0f
     private var hy = 0f
 
@@ -85,7 +89,7 @@ class MacroService : AccessibilityService() {
     }
 
     // ---- settings ----
-    fun afkOn(): Boolean = prefs.getBoolean("afk", true)
+    fun afkOn(): Boolean = prefs.getBoolean("afk", false)
     fun afkMs(): Long = prefs.getInt("afkMin", 10) * 60_000L
     fun pFail(): Double =
         doubleArrayOf(0.40, 0.22, 0.08, 0.018)[prefs.getInt("diff", 0).coerceIn(0, 3)]
@@ -124,11 +128,24 @@ class MacroService : AccessibilityService() {
     private fun clampX(x: Float): Float = x.coerceIn(2f, (screen()[0] - 2).toFloat())
     private fun clampY(y: Float): Float = y.coerceIn(2f, (screen()[1] - 2).toFloat())
 
+    private fun removeView(v: View?) {
+        if (v == null) return
+        try {
+            wm.removeView(v)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** One finger press of [dur] ms at (x, y). Blocks until the press is finished. */
     fun tap(x: Float, y: Float, dur: Long): Boolean {
         val latch = CountDownLatch(1)
         var ok = false
         main.post {
-            val p = Path().apply { moveTo(clampX(x), clampY(y)) }
+            val cx = clampX(x)
+            val cy = clampY(y)
+            val mark = markAdd(cx, cy)
+            if (mark != null) main.postDelayed({ removeView(mark) }, maxOf(dur, 500L))
+            val p = Path().apply { moveTo(cx, cy) }
             val g = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceAtLeast(1)))
                 .build()
@@ -144,7 +161,7 @@ class MacroService : AccessibilityService() {
             }, null)
             if (!sent) latch.countDown()
         }
-        latch.await(2, TimeUnit.SECONDS)
+        latch.await(dur + 2000, TimeUnit.MILLISECONDS)
         return ok
     }
 
@@ -153,7 +170,8 @@ class MacroService : AccessibilityService() {
             hx = clampX(x)
             hy = clampY(y)
             holdWanted = true
-            if (!holdBusy && holdStroke == null) startHold()
+            if (holdMark == null) holdMark = markAdd(hx, hy)
+            if (!pulsing) pulse()
         }
     }
 
@@ -165,46 +183,29 @@ class MacroService : AccessibilityService() {
         main.post { holdWanted = false }
     }
 
-    private fun startHold() {
-        val p = Path().apply { moveTo(hx, hy) }
-        val s = GestureDescription.StrokeDescription(p, 0, 70, true)
-        holdStroke = s
-        dispatchHold(s)
-    }
-
-    private fun stepHold() {
-        val s = holdStroke ?: return
-        val p = Path().apply { moveTo(hx, hy) }
-        if (holdWanted) {
-            val n = s.continueStroke(p, 0, 70, true)
-            holdStroke = n
-            dispatchHold(n)
-        } else {
-            val n = s.continueStroke(p, 0, 5, false)
-            holdStroke = null
-            dispatchHold(n)
+    /** Presses for 110 ms, then again, until [holdWanted] turns false. */
+    private fun pulse() {
+        if (!holdWanted) {
+            pulsing = false
+            removeView(holdMark)
+            holdMark = null
+            return
         }
-    }
-
-    private fun dispatchHold(s: GestureDescription.StrokeDescription) {
-        holdBusy = true
-        val g = GestureDescription.Builder().addStroke(s).build()
+        pulsing = true
+        val p = Path().apply { moveTo(hx, hy) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 110))
+            .build()
         val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                holdBusy = false
-                if (holdStroke != null) stepHold() else if (holdWanted) startHold()
+                main.post { pulse() }
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
-                holdBusy = false
-                holdStroke = null
-                if (holdWanted) main.postDelayed({ if (holdWanted && !holdBusy && holdStroke == null) startHold() }, 60)
+                main.postDelayed({ pulse() }, 30)
             }
         }, null)
-        if (!sent) {
-            holdBusy = false
-            holdStroke = null
-        }
+        if (!sent) main.postDelayed({ pulse() }, 50)
     }
 
     // ---- macro on/off ----
@@ -250,13 +251,31 @@ class MacroService : AccessibilityService() {
             cornerRadius = dp(r).toFloat()
         }
 
-    private fun lp(w: Int, h: Int): WindowManager.LayoutParams =
-        WindowManager.LayoutParams(
+    /** Overlay window of the "draw over other apps" kind: it stays below the notification shade. */
+    private fun lp(w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val p = WindowManager.LayoutParams(
             w, h,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            flags,
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }
+        )
+        p.gravity = Gravity.TOP or Gravity.START
+        if (Build.VERSION.SDK_INT >= 28) {
+            p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        return p
+    }
+
+    private fun addOverlay(v: View, p: WindowManager.LayoutParams): Boolean =
+        try {
+            wm.addView(v, p)
+            true
+        } catch (_: Throwable) {
+            false
+        }
 
     private fun attachDrag(
         v: View, p: WindowManager.LayoutParams, kx: String, ky: String,
@@ -297,28 +316,46 @@ class MacroService : AccessibilityService() {
         }
     }
 
-    // ---- floating bubble ----
+    // ---- tap marks (circle where the macro presses) ----
+    private fun markAdd(x: Float, y: Float): View? {
+        if (!prefs.getBoolean("marks", true)) return null
+        val r = dp(22)
+        val v = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(70, 155, 92, 255))
+                setStroke(dp(3), Color.argb(230, 180, 140, 255))
+            }
+        }
+        val p = lp(r * 2, r * 2, false).apply {
+            this.x = (x - r).toInt()
+            this.y = (y - r).toInt()
+        }
+        return if (addOverlay(v, p)) v else null
+    }
+
+    // ---- floating fish button ----
     fun showUi() {
         main.post {
+            if (!Settings.canDrawOverlays(this)) {
+                toast("Включите для МакроФиш «Поверх других приложений» и откройте приложение снова.")
+                return@post
+            }
             if (bubble == null) addBubble()
-            toast("МакроФиш готов. Откройте Fisch и нажмите на 🐟")
+            toast("МакроФиш готов. Откройте Fisch и нажмите на рыбку.")
         }
     }
 
     private fun addBubble() {
-        val t = TextView(this).apply {
-            text = "🐟"
-            textSize = 26f
-            gravity = Gravity.CENTER
-            background = rounded(Color.parseColor("#CC0B2A4A"), 26)
+        val t = ImageView(this).apply {
+            setImageResource(R.drawable.ic_bubble)
         }
         val p = lp(dp(52), dp(52)).apply {
-            x = prefs.getInt("bx", dp(8))
-            y = prefs.getInt("by", dp(110))
+            x = prefs.getInt("bx2", 0)
+            y = prefs.getInt("by2", dp(110))
         }
-        attachDrag(t, p, "bx", "by", { true }) { if (panel == null) openPanel() else closePanel() }
-        wm.addView(t, p)
-        bubble = t
+        attachDrag(t, p, "bx2", "by2", { true }) { if (panel == null) openPanel() else closePanel() }
+        if (addOverlay(t, p)) bubble = t
     }
 
     private fun label(text: String, size: Float, color: Int, bold: Boolean = false): TextView =
@@ -352,15 +389,16 @@ class MacroService : AccessibilityService() {
         val bl = b.layoutParams as WindowManager.LayoutParams
         val s = screen()
         val grey = Color.parseColor("#33506E")
+        val green = Color.parseColor("#2E7D32")
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(8), dp(12), dp(12))
             background = rounded(Color.parseColor("#F2102238"), 14)
         }
-        col.addView(label("МакроФиш 0.1.0-alpha", 16f, Color.WHITE, true))
+        col.addView(label("МакроФиш $VERSION", 16f, Color.WHITE, true))
         col.addView(
             if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
-            else btn("▶ ВКЛЮЧИТЬ", Color.parseColor("#2E7D32")) { startMacro() }
+            else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
         )
         col.addView(label("Сложность: Новичок", 13f, Color.parseColor("#B8C7D9")))
 
@@ -370,16 +408,36 @@ class MacroService : AccessibilityService() {
             openPanel()
         })
         val m = prefs.getInt("afkMin", 10)
-        col.addView(btn("Прыжок каждые $m мин (сменить)", grey) {
-            val n = when (m) {
-                5 -> 10
-                10 -> 15
-                15 -> 20
-                else -> 5
+        col.addView(label("Прыжок каждые (минут):", 12f, Color.parseColor("#B8C7D9")))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        for (v in intArrayOf(5, 10, 15, 20)) {
+            val chip = TextView(this).apply {
+                text = "$v"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
+                background = rounded(if (v == m) green else grey, 10)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(4) }
+                setOnClickListener {
+                    prefs.edit().putInt("afkMin", v).apply()
+                    if (v == 20) toast("При 20 минутах макрос может не успеть прыгнуть, и вас кикнет за бездействие.")
+                    openPanel()
+                }
             }
-            prefs.edit().putInt("afkMin", n).apply()
-            if (n == 20) toast("При 20 минутах макрос может не успеть прыгнуть, и вас кикнет за бездействие.")
-            openPanel()
+            row.addView(chip)
+        }
+        col.addView(row)
+        col.addView(btn("Тест прыжка", grey) {
+            val sc = screen()
+            val jp = jumpPoint(sc[0], sc[1])
+            Thread { tap(jp.first, jp.second, 80) }.start()
         })
         val jm = prefs.getBoolean("jm", false)
         col.addView(btn(if (jm) "Кнопка прыжка: ваша (задать заново)" else "Кнопка прыжка: стандартная (задать)", grey) {
@@ -399,6 +457,11 @@ class MacroService : AccessibilityService() {
                 openPanel()
             }
         )
+        val marks = prefs.getBoolean("marks", true)
+        col.addView(btn("Показывать нажатия: " + if (marks) "да" else "нет", grey) {
+            prefs.edit().putBoolean("marks", !marks).apply()
+            openPanel()
+        })
         col.addView(
             label(
                 "Макрос не читерский (только смотрит на экран и нажимает), но бан всё равно возможен. Используйте на свой риск.",
@@ -415,16 +478,11 @@ class MacroService : AccessibilityService() {
             x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
             y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
         }
-        wm.addView(sv, p)
-        panel = sv
+        if (addOverlay(sv, p)) panel = sv
     }
 
     private fun closePanel() {
-        val v = panel ?: return
-        try {
-            wm.removeView(v)
-        } catch (_: Throwable) {
-        }
+        removeView(panel)
         panel = null
     }
 
@@ -444,9 +502,10 @@ class MacroService : AccessibilityService() {
             y = prefs.getInt("sy", (s[1] * 0.16f).toInt())
         }
         attachDrag(t, p, "sx", "sy", { editMode }) { if (!editMode) stopMacro() }
-        wm.addView(t, p)
-        stopBar = t
-        updateStopBarText()
+        if (addOverlay(t, p)) {
+            stopBar = t
+            updateStopBarText()
+        }
     }
 
     private fun updateStopBarText() {
@@ -454,11 +513,7 @@ class MacroService : AccessibilityService() {
     }
 
     private fun hideStopBar() {
-        val v = stopBar ?: return
-        try {
-            wm.removeView(v)
-        } catch (_: Throwable) {
-        }
+        removeView(stopBar)
         stopBar = null
     }
 
@@ -481,32 +536,24 @@ class MacroService : AccessibilityService() {
                 val s = screen()
                 prefs.edit().putBoolean("jm", true)
                     .putFloat("jx", e.rawX / s[0]).putFloat("jy", e.rawY / s[1]).apply()
-                try {
-                    wm.removeView(v)
-                } catch (_: Throwable) {
-                }
+                removeView(v)
                 catcher = null
                 toast("Кнопка прыжка сохранена")
             }
             true
         }
-        wm.addView(v, p)
-        catcher = v
+        if (addOverlay(v, p)) catcher = v
     }
 
     private fun removeAll() {
         closePanel()
         hideStopBar()
-        for (v in listOf(bubble, catcher)) {
-            if (v != null) {
-                try {
-                    wm.removeView(v)
-                } catch (_: Throwable) {
-                }
-            }
-        }
+        removeView(bubble)
+        removeView(catcher)
+        removeView(holdMark)
         bubble = null
         catcher = null
+        holdMark = null
         editMode = false
     }
 
