@@ -267,12 +267,11 @@ object Ocr {
         return t.contains("SHAKE") || t.contains("SHAK") || t.contains("HAKE") || lev(t, "SHAKE") <= 1
     }
 
-    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar, cast button. */
+    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar. */
     private fun allowed(fx: Float, fy: Float): Boolean {
         if (fy < 0.10f) return false
         if (fx < 0.27f && fy < 0.22f) return false
         if (fy > 0.86f) return false
-        if (Math.abs(fx - 0.811f) < 0.05f && Math.abs(fy - 0.698f) < 0.10f) return false
         return true
     }
 

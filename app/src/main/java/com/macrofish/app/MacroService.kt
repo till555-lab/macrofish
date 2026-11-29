@@ -41,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.4-beta"
+        const val VERSION = "0.1.5-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -616,7 +616,7 @@ class MacroService : AccessibilityService() {
             prefs.edit().putBoolean("autoShake", !autoShake()).apply()
             openPanel()
         })
-        col.addView(btn("Авто-мини-игра: " + if (autoMini()) "да" else "нет", grey) {
+        col.addView(btn("Авто-ловля рыбы: " + if (autoMini()) "да" else "нет", grey) {
             prefs.edit().putBoolean("autoMini", !autoMini()).apply()
             openPanel()
         })
