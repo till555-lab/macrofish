@@ -73,7 +73,7 @@ class Engine(private val svc: MacroService) {
     private fun loop() {
         val proj = ProjectionService.instance
         if (proj == null) {
-            svc.toast("Нет записи экрана. Откройте МакроФиш заново.")
+            svc.toast("Нет записи экрана. Откройте MacroFish заново.")
             return
         }
         var fails = 0
@@ -106,15 +106,15 @@ class Engine(private val svc: MacroService) {
         }
     }
 
-    private fun castPoint(proj: ProjectionService) =
-        floatArrayOf(proj.w * 0.811f + jit(8), proj.h * 0.698f + jit(8))
+    private fun castPoint(proj: ProjectionService): FloatArray {
+        val p = svc.castPoint(proj.w, proj.h)
+        return floatArrayOf(p.first + jit(8), p.second + jit(8))
+    }
 
-    /** One long press with a random length from 1.000 to 3.000 seconds (any millisecond). */
-    /** One long press on the cast button: 1.000 to 3.000 s, random down to the millisecond. */
+    /** One long press on the cast button. Length comes from the menu (random around it if enabled). */
     private fun cast(proj: ProjectionService) {
         val p = castPoint(proj)
-        val dur = 1000L + rnd.nextInt(2001)
-        svc.tap(p[0], p[1], dur)
+        svc.tap(p[0], p[1], svc.castDuration())
         pause(700, 1000)
     }
 
@@ -124,13 +124,7 @@ class Engine(private val svc: MacroService) {
     }
 
     private fun jump(proj: ProjectionService) {
-        val p = svc.jumpPoint(proj.w, proj.h)
-        svc.tap(p.first + jit(6), p.second + jit(6), rr(60, 110).toLong())
-        pause(350, 600)
-        if (rnd.nextBoolean()) {
-            svc.tap(p.first + jit(6), p.second + jit(6), rr(60, 110).toLong())
-            pause(300, 500)
-        }
+        svc.afkJump(proj.w, proj.h)
     }
 
     /** Taps SHAKE (found by its text) until the reel minigame shows up. */
@@ -138,10 +132,15 @@ class Engine(private val svc: MacroService) {
         val t0 = now()
         var shakes = 0
         var lastSeen = now()
+        var miss = 0
+        var lastX = -100f
+        var lastY = -100f
         while (alive()) {
             val obs = proj.withFrame { Vision.observe(it) }
             if (obs != null && obs.active) return true
-            val bmp = proj.withFrame { it.toBitmap(0.5f) }
+            // every third miss look closer (bigger picture, slower but sharper)
+            val scale = if (miss % 3 == 2) 0.75f else 0.45f
+            val bmp = proj.withFrame { it.toBitmap(scale) }
             var px = -1f
             var py = -1f
             if (bmp != null) {
@@ -154,19 +153,34 @@ class Engine(private val svc: MacroService) {
                 bmp.recycle()
             }
             if (px >= 0f) {
-                svc.tap(px + jit(5), py + jit(5), rr(45, 95).toLong())
+                var ox = jit(5)
+                var oy = jit(5)
+                // same spot again and the button did not react: try a slightly different point
+                if (Math.abs(px - lastX) < 12f && Math.abs(py - lastY) < 12f) {
+                    ox += jit(22)
+                    oy += jit(22)
+                }
+                svc.tap(px + ox, py + oy, rr(45, 95).toLong())
+                lastX = px
+                lastY = py
                 shakes++
+                miss = 0
                 lastSeen = now()
-                pause(430, 640)
+                pause(180, 300)
                 continue
             }
+            miss++
             if (shakes == 0 && now() - t0 > 14000) return false
             if (shakes > 0 && now() - lastSeen > 4500) return false
-            nap(150)
+            nap(80)
         }
         return false
     }
 
+    /**
+     * Keeps the rod bar under the fish marker: hold = bar goes right, release = bar goes left.
+     * If the bar cannot be seen, it presses at random for a while until it finds it again.
+     */
     private fun minigame(proj: ProjectionService) {
         val t0 = now()
         val slipAtInit = if (rnd.nextDouble() < svc.pFail()) t0 + rr(2500, 6500) else Long.MAX_VALUE
@@ -174,15 +188,15 @@ class Engine(private val svc: MacroService) {
         var slipUntil = 0L
         val hx = proj.w * 0.70f + jit(12)
         val hy = proj.h * 0.30f + jit(12)
-        var holdRight = true
-        var calibrated = false
-        var calStart = 0L
-        var calC = 0.0
         var holding = false
         var want = false
         var lastC = -1.0
         var lastT = 0L
         var inactiveSince = 0L
+        var noBarsSince = 0L
+        var swapAt = 0L
+        var lastFish = -1.0
+        var lastFishT = 0L
 
         while (alive() && now() - t0 < 90_000) {
             val obs = proj.withFrame { Vision.observe(it) }
@@ -199,46 +213,53 @@ class Engine(private val svc: MacroService) {
             }
             inactiveSince = 0L
             val bars = obs.bars
+            var wantNow: Boolean
             if (bars == null) {
-                nap(40)
-                continue
-            }
-
-            // learn once which way "hold" moves the bar
-            if (!calibrated) {
-                if (calStart == 0L) {
-                    calStart = t
-                    calC = bars.center
-                    svc.holdDown(hx, hy)
-                    holding = true
+                // lost the bar (boss covers it?): after a short wait press at random to catch on again
+                if (noBarsSince == 0L) noBarsSince = t
+                if (t - noBarsSince < 350) {
                     nap(40)
                     continue
                 }
-                if (t - calStart >= 320) {
-                    holdRight = (bars.center - calC) > -3.0
-                    svc.holdUp()
-                    holding = false
-                    calibrated = true
-                    lastC = -1.0
+                if (t >= swapAt) {
+                    want = !want
+                    swapAt = t + rr(120, 320)
                 }
-                nap(30)
-                continue
-            }
+                wantNow = want
+                lastC = -1.0
+            } else {
+                noBarsSince = 0L
+                val c = bars.center
+                val dt = (t - lastT) / 1000.0
+                val vel = if (lastC >= 0 && dt > 0.0 && dt < 0.4) (c - lastC) / dt else 0.0
+                lastC = c
+                lastT = t
+                if (bars.fishSeen) {
+                    lastFish = bars.fishX
+                    lastFishT = t
+                }
+                val known = bars.fishSeen || (lastFish >= 0 && t - lastFishT < 500)
+                if (!known) {
+                    // fish is not visible (inside the bar / hidden): hover with short alternating presses
+                    if (t >= swapAt) {
+                        want = !want
+                        swapAt = t + rr(90, 170)
+                    }
+                    wantNow = want
+                } else {
+                    val fx = if (bars.fishSeen) bars.fishX else lastFish
+                    val pred = c + vel * 0.12
+                    val th = bars.half * 0.12
+                    wantNow = if (pred < fx - th) true else if (pred > fx + th) false else want
+                }
 
-            val c = bars.center
-            val dt = (t - lastT) / 1000.0
-            val vel = if (lastC >= 0 && dt > 0.0 && dt < 0.4) (c - lastC) / dt else 0.0
-            lastC = c
-            lastT = t
-            val pred = c + vel * 0.12
-            var wantNow = if (holdRight) pred < bars.fishX else pred > bars.fishX
-
-            // "beginner" slips: now and then the macro gets distracted and loses the fish
-            if (t >= slipAt) {
-                if (slipUntil == 0L) slipUntil = t + rr(2500, 4000)
-                if (t < slipUntil) wantNow = !wantNow else slipAt = Long.MAX_VALUE
+                // "beginner" slips: now and then the macro gets distracted and loses the fish
+                if (t >= slipAt) {
+                    if (slipUntil == 0L) slipUntil = t + rr(2500, 4000)
+                    if (t < slipUntil) wantNow = !wantNow else slipAt = Long.MAX_VALUE
+                }
+                if (rnd.nextInt(100) < 3) wantNow = want
             }
-            if (rnd.nextInt(100) < 3) wantNow = want
             want = wantNow
 
             if (wantNow && !holding) {

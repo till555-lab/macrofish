@@ -73,10 +73,10 @@ class ProjectionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "МакроФиш", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL, "MacroFish", NotificationManager.IMPORTANCE_LOW)
         )
         val n = Notification.Builder(this, CHANNEL)
-            .setContentTitle("МакроФиш")
+            .setContentTitle("MacroFish")
             .setContentText("Работает на устройстве, без интернета")
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setOngoing(true)

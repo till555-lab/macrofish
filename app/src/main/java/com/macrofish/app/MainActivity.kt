@@ -48,7 +48,7 @@ class MainActivity : Activity() {
     private fun route() {
         when {
             !prefs.getBoolean("unlocked", false) -> showKey()
-            !overlayOk() || !a11yEnabled() -> showSetup()
+            !a11yEnabled() -> showSetup()
             !autoStarted -> {
                 autoStarted = true
                 startCapture()
@@ -56,8 +56,6 @@ class MainActivity : Activity() {
             else -> showReady()
         }
     }
-
-    private fun overlayOk(): Boolean = Settings.canDrawOverlays(this)
 
     private fun a11yEnabled(): Boolean {
         if (MacroService.instance != null) return true
@@ -134,9 +132,9 @@ class MainActivity : Activity() {
             }
         }
         show(
-            tv("🎣 МакроФиш", 30f, true),
+            tv("🎣 MacroFish", 30f, true),
             tv(
-                "Здравствуйте! Это МакроФиш.\n\n" +
+                "Здравствуйте! Это MacroFish.\n\n" +
                     "Этот макрос разработан только для ограниченного количества людей, потому что сам Fisch " +
                     "запрещает раздавать макросы другим людям. Поэтому разработчик не хочет, чтобы кто-то другой " +
                     "получил этот макрос. Извините 😢",
@@ -162,19 +160,15 @@ class MainActivity : Activity() {
     }
 
     private fun showSetup() {
-        val a11y = a11yEnabled()
-        val overlay = Settings.canDrawOverlays(this)
-        val ok = "✅ "
-        val no = "❌ "
         show(
-            tv("Осталось включить две вещи", 24f, true),
+            tv("Осталось включить одну вещь", 24f, true),
             tv(
-                "МакроФиш полностью работает на вашем устройстве. Ему даже не нужен интернет, " +
+                "MacroFish полностью работает на вашем устройстве. Ему даже не нужен интернет, " +
                     "поэтому можете не бояться.",
                 16f
             ),
             tv(
-                (if (a11y) ok else no) + "1) Специальные возможности: найдите МакроФиш и включите его. " +
+                "Специальные возможности: найдите MacroFish и включите его. " +
                     "Так макрос сможет нажимать на экран и узнавать, что открыт Roblox.",
                 16f
             ),
@@ -183,22 +177,12 @@ class MainActivity : Activity() {
             },
             tv(
                 "Если переключатель серый и не нажимается: откройте «О приложении» → три точки сверху → " +
-                    "«Разрешить ограниченные настройки», потом снова включите МакроФиш.",
+                    "«Разрешить ограниченные настройки», потом снова включите MacroFish.",
                 14f, false, Color.parseColor("#B8C7D9")
             ),
             button("Открыть «О приложении»", Color.parseColor("#33506E")) {
                 startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-                )
-            },
-            tv(
-                (if (overlay) ok else no) + "2) Поверх других приложений: включите для МакроФиш. " +
-                    "Так меню будет видно над игрой.",
-                16f
-            ),
-            button("Открыть «Поверх других приложений»", Color.parseColor("#2E7D32")) {
-                startActivity(
-                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
                 )
             },
             tv(
@@ -211,13 +195,13 @@ class MainActivity : Activity() {
 
     private fun showReady() {
         show(
-            tv("🎣 МакроФиш", 30f, true),
+            tv("🎣 MacroFish", 30f, true),
             tv(
                 "Нажмите «Запустить», разрешите запись экрана (выберите «Весь экран») " +
                     "и откройте Fisch. Меню с рыбкой 🐟 появится поверх игры.",
                 16f
             ),
-            button("Запустить МакроФиш", Color.parseColor("#2E7D32")) { startCapture() }
+            button("Запустить MacroFish", Color.parseColor("#2E7D32")) { startCapture() }
         )
     }
 
@@ -243,7 +227,7 @@ class MainActivity : Activity() {
             if (svc != null) {
                 svc.showUi()
             } else {
-                Toast.makeText(this, "Включите МакроФиш в специальных возможностях", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Включите MacroFish в специальных возможностях", Toast.LENGTH_LONG).show()
             }
             finish()
         } else {

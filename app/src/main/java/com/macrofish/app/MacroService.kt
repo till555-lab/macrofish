@@ -12,7 +12,6 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -26,13 +25,15 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Locale
+import java.util.Random
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * Accessibility service: draws the floating menu (below the system shade),
- * taps/holds the screen and tells the engine which app is on screen.
+ * Accessibility service: draws the floating fish button and menu, taps/holds the screen
+ * and tells the engine which app is on screen.
  */
 class MacroService : AccessibilityService() {
 
@@ -40,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.1-beta"
+        const val VERSION = "0.1.2-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -57,6 +58,10 @@ class MacroService : AccessibilityService() {
     private var catcher: View? = null
     private var holdMark: View? = null
     private var editMode = false
+    private var sayView: TextView? = null
+    private var watcher: Thread? = null
+    private var wasRoblox = false
+    private val rndJ = Random()
 
     // ---- touch hold (main thread only): a series of short presses ----
     private var holdWanted = false
@@ -69,6 +74,7 @@ class MacroService : AccessibilityService() {
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences("mf", MODE_PRIVATE)
+        startWatcher()
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
@@ -85,6 +91,7 @@ class MacroService : AccessibilityService() {
         engine.stop()
         main.post { removeAll() }
         instance = null
+        watcher = null
         return super.onUnbind(intent)
     }
 
@@ -101,8 +108,88 @@ class MacroService : AccessibilityService() {
             Pair(0.879f * w, 0.87f * h)
         }
 
-    fun toast(s: String) {
-        main.post { Toast.makeText(applicationContext, s, Toast.LENGTH_LONG).show() }
+    fun castMs(): Int = prefs.getInt("castMs", 600).coerceIn(200, 3000)
+    fun castRnd(): Boolean = prefs.getBoolean("castRnd", true)
+
+    /** Cast press length in ms: the menu value, random around it (+-0.25 s, any millisecond) if enabled. */
+    fun castDuration(): Long {
+        val base = castMs().toLong()
+        return if (castRnd()) (base + rndJ.nextInt(501) - 250).coerceIn(150L, 3250L) else base
+    }
+
+    fun castPoint(w: Int, h: Int): Pair<Float, Float> = Pair(0.811f * w, 0.698f * h)
+
+    /** What the anti-AFK does: one or two jump presses with random pauses. Call from a worker thread. */
+    fun afkJump(w: Int, h: Int) {
+        val p = jumpPoint(w, h)
+        tap(p.first + rndJ.nextInt(13) - 6, p.second + rndJ.nextInt(13) - 6, 60L + rndJ.nextInt(51))
+        Thread.sleep(350L + rndJ.nextInt(251))
+        if (rndJ.nextBoolean()) {
+            tap(p.first + rndJ.nextInt(13) - 6, p.second + rndJ.nextInt(13) - 6, 60L + rndJ.nextInt(51))
+            Thread.sleep(300L + rndJ.nextInt(201))
+        }
+    }
+
+    /** A short message line at the top of the screen (a Toast is hidden by some phones over games). */
+    fun say(s: String) {
+        main.post {
+            removeView(sayView)
+            sayView = null
+            val sc = screen()
+            val t = TextView(this).apply {
+                text = s
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxWidth = sc[0] - dp(32)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = rounded(Color.parseColor("#E6102238"), 12)
+            }
+            val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, false).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = 0
+                y = dp(24)
+            }
+            if (addOverlay(t, p)) {
+                sayView = t
+                val ms = (2200L + s.length * 55L).coerceIn(3500L, 6500L)
+                main.postDelayed({
+                    if (sayView === t) {
+                        removeView(t)
+                        sayView = null
+                    }
+                }, ms)
+            } else {
+                Toast.makeText(applicationContext, s, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun toast(s: String) = say(s)
+
+    // ---- watches which app is on screen: leaving Roblox closes the menu ----
+    private fun startWatcher() {
+        if (watcher != null) return
+        val me = this
+        watcher = Thread({
+            try {
+                while (instance === me) {
+                    Thread.sleep(400)
+                    val p = foregroundPkg()
+                    if (p == null || p == packageName) continue
+                    if (p == ROBLOX) {
+                        wasRoblox = true
+                    } else if (wasRoblox) {
+                        wasRoblox = false
+                        main.post { closePanel() }
+                    }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }, "mf-watch").also {
+            it.isDaemon = true
+            it.start()
+        }
     }
 
     // ---- which app is on screen ----
@@ -211,11 +298,11 @@ class MacroService : AccessibilityService() {
     // ---- macro on/off ----
     fun startMacro() {
         if (ProjectionService.instance == null) {
-            toast("Нет записи экрана. Откройте МакроФиш заново.")
+            toast("Нет записи экрана. Откройте MacroFish заново.")
             return
         }
         if (foregroundPkg() != ROBLOX) {
-            toast("Сначала откройте Fisch в Roblox, потом включайте макрос.")
+            say("Сначала откройте Fisch в Roblox, потом включайте макрос.")
             return
         }
         if (engine.running) return
@@ -251,14 +338,14 @@ class MacroService : AccessibilityService() {
             cornerRadius = dp(r).toFloat()
         }
 
-    /** Overlay window of the "draw over other apps" kind: it stays below the notification shade. */
+    /** Accessibility overlay window (needs no extra permission). */
     private fun lp(w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
         var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         val p = WindowManager.LayoutParams(
             w, h,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             flags,
             PixelFormat.TRANSLUCENT
         )
@@ -337,12 +424,8 @@ class MacroService : AccessibilityService() {
     // ---- floating fish button ----
     fun showUi() {
         main.post {
-            if (!Settings.canDrawOverlays(this)) {
-                toast("Включите для МакроФиш «Поверх других приложений» и откройте приложение снова.")
-                return@post
-            }
             if (bubble == null) addBubble()
-            toast("МакроФиш готов. Откройте Fisch и нажмите на рыбку.")
+            say("MacroFish готов. Откройте Fisch и нажмите на рыбку.")
         }
     }
 
@@ -395,7 +478,7 @@ class MacroService : AccessibilityService() {
             setPadding(dp(12), dp(8), dp(12), dp(12))
             background = rounded(Color.parseColor("#F2102238"), 14)
         }
-        col.addView(label("МакроФиш $VERSION", 16f, Color.WHITE, true))
+        col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
         col.addView(
             if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
             else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
@@ -427,18 +510,48 @@ class MacroService : AccessibilityService() {
                     .apply { marginEnd = dp(4) }
                 setOnClickListener {
                     prefs.edit().putInt("afkMin", v).apply()
-                    if (v == 20) toast("При 20 минутах макрос может не успеть прыгнуть, и вас кикнет за бездействие.")
+                    if (v == 20) say("При 20 минутах макрос может не успеть прыгнуть, и вас кикнет за бездействие.")
                     openPanel()
                 }
             }
             row.addView(chip)
         }
         col.addView(row)
-        col.addView(btn("Тест прыжка", grey) {
-            val sc = screen()
-            val jp = jumpPoint(sc[0], sc[1])
-            Thread { tap(jp.first, jp.second, 80) }.start()
+        col.addView(btn("Тест анти-АФК", grey) { testAfk() })
+
+        // cast press length
+        val cm = castMs()
+        col.addView(label("Заброс: " + String.format(Locale.US, "%.2f", cm / 1000.0) + " с", 13f, Color.parseColor("#B8C7D9")))
+        val crow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        fun stepBtn(text: String, delta: Int): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(8))
+            background = rounded(grey, 10)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(4) }
+            setOnClickListener {
+                prefs.edit().putInt("castMs", (castMs() + delta).coerceIn(200, 3000)).apply()
+                openPanel()
+            }
+        }
+        crow.addView(stepBtn("−", -50))
+        crow.addView(stepBtn("+", 50))
+        col.addView(crow)
+        val cr = castRnd()
+        col.addView(btn("Случайное время заброса: " + if (cr) "да" else "нет", grey) {
+            prefs.edit().putBoolean("castRnd", !cr).apply()
+            openPanel()
         })
+        if (!engine.running) col.addView(btn("Тест заброса", grey) { testCast() })
+
         val jm = prefs.getBoolean("jm", false)
         col.addView(btn(if (jm) "Кнопка прыжка: ваша (задать заново)" else "Кнопка прыжка: стандартная (задать)", grey) {
             pickJump()
@@ -469,11 +582,11 @@ class MacroService : AccessibilityService() {
             )
         )
         col.addView(btn("Закрыть меню", grey) { closePanel() })
-        col.addView(btn("Выйти из МакроФиш", Color.parseColor("#6D2B2B")) { exitAll() })
+        col.addView(btn("Выйти из MacroFish", Color.parseColor("#6D2B2B")) { exitAll() })
 
         val sv = ScrollView(this).apply { addView(col) }
         val pw = dp(270)
-        val ph = minOf(dp(400), s[1] - dp(24))
+        val ph = minOf(dp(440), s[1] - dp(24))
         val p = lp(pw, ph).apply {
             x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
             y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
@@ -517,6 +630,28 @@ class MacroService : AccessibilityService() {
         stopBar = null
     }
 
+    // ---- tests (only while Roblox is on screen, so nothing else gets tapped) ----
+    private fun testCast() {
+        if (engine.running) return
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch, потом жмите тест.")
+            return
+        }
+        val sc = screen()
+        val p = castPoint(sc[0], sc[1])
+        val d = castMs().toLong()
+        Thread { tap(p.first, p.second, d) }.start()
+    }
+
+    private fun testAfk() {
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch, потом жмите тест.")
+            return
+        }
+        val sc = screen()
+        Thread { afkJump(sc[0], sc[1]) }.start()
+    }
+
     // ---- manual jump button ----
     private fun pickJump() {
         closePanel()
@@ -538,7 +673,7 @@ class MacroService : AccessibilityService() {
                     .putFloat("jx", e.rawX / s[0]).putFloat("jy", e.rawY / s[1]).apply()
                 removeView(v)
                 catcher = null
-                toast("Кнопка прыжка сохранена")
+                say("Кнопка прыжка сохранена")
             }
             true
         }
@@ -551,6 +686,8 @@ class MacroService : AccessibilityService() {
         removeView(bubble)
         removeView(catcher)
         removeView(holdMark)
+        removeView(sayView)
+        sayView = null
         bubble = null
         catcher = null
         holdMark = null
@@ -561,6 +698,6 @@ class MacroService : AccessibilityService() {
         engine.stop()
         removeAll()
         stopService(Intent(this, ProjectionService::class.java))
-        toast("МакроФиш выключен. Чтобы вернуть меню, откройте приложение.")
+        say("MacroFish выключен. Чтобы вернуть меню, откройте приложение.")
     }
 }
