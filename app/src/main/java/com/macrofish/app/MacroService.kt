@@ -41,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.6-beta"
+        const val VERSION = "0.1.7-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())

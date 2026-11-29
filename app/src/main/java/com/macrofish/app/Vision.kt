@@ -29,7 +29,31 @@ object Vision {
      * The reel minigame shows a progress bar under the main bar: a thin dark band (about 8-14 px)
      * with a lighter line right above and right below it. (The frame is grey, not white.)
      */
-    fun miniActive(f: Frame): Boolean {
+    fun miniActive(f: Frame): Boolean = progressFrame(f) || trackStrip(f)
+
+    /**
+     * The main bar's dark track itself: a long uniform dark strip across the middle of the screen
+     * at the bar's height (still there when the progress bar below is filled with white).
+     */
+    private fun trackStrip(f: Frame): Boolean {
+        val xa = (0.34 * f.w).toInt()
+        val xb = (0.66 * f.w).toInt()
+        for (fy in doubleArrayOf(0.823, 0.835, 0.847)) {
+            val y = (fy * f.h).toInt()
+            var d = 0
+            var n = 0
+            var x = xa
+            while (x < xb) {
+                if (maxOf(f.r(x, y), f.g(x, y), f.b(x, y)) < 80) d++
+                n++
+                x += 4
+            }
+            if (d < 0.3 * n) return false
+        }
+        return true
+    }
+
+    private fun progressFrame(f: Frame): Boolean {
         val xa = (0.43 * f.w).toInt()
         val xb = (0.57 * f.w).toInt()
         val step = 6

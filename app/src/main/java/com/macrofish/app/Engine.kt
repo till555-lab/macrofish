@@ -229,6 +229,7 @@ class Engine(private val svc: MacroService) {
         var swapAt = 0L
         var lastFish = -1.0
         var lastFishT = 0L
+        var velS = 0.0
         var lastDbg = 0L
         val trackL = proj.w * 0.319f
         val trackR = proj.w * 0.680f
@@ -242,7 +243,7 @@ class Engine(private val svc: MacroService) {
             }
             if (!obs.active) {
                 if (inactiveSince == 0L) inactiveSince = t
-                if (t - inactiveSince > 700) break
+                if (t - inactiveSince > 2500) break
                 nap(40)
                 continue
             }
@@ -291,14 +292,16 @@ class Engine(private val svc: MacroService) {
                 noBarsSince = 0L
                 val c = bars.center
                 val dt = (t - lastT) / 1000.0
-                val vel = if (lastC >= 0 && dt > 0.0 && dt < 0.4) (c - lastC) / dt else 0.0
+                val velRaw = if (lastC >= 0 && dt > 0.0 && dt < 0.4) (c - lastC) / dt else 0.0
+                velS = 0.5 * velS + 0.5 * velRaw
+                val vel = velS
                 lastC = c
                 lastT = t
                 if (bars.fishSeen) {
                     lastFish = bars.fishX
                     lastFishT = t
                 }
-                val known = bars.fishSeen || (lastFish >= 0 && t - lastFishT < 500)
+                val known = bars.fishSeen || (lastFish >= 0 && t - lastFishT < 1500)
                 if (!known) {
                     // fish is not visible (inside the bar / hidden): hover with alternating holds
                     if (t >= swapAt) {
@@ -309,7 +312,7 @@ class Engine(private val svc: MacroService) {
                 } else {
                     val fx = if (bars.fishSeen) bars.fishX else lastFish
                     val pred = c + vel * 0.12
-                    val th = bars.half * 0.12
+                    val th = bars.half * 0.15
                     wantNow = if (pred < fx - th) true else if (pred > fx + th) false else want
                 }
 
