@@ -1,0 +1,1238 @@
+=== FILE: README.md ===
+# macrofish
+
+MacroFish: private on-device helper for Roblox Fisch (Android). Version 0.1.5-beta.
+=== FILE: app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.macrofish.app"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.macrofish.app"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 6
+        versionName = "0.1.5-beta"
+    }
+
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("macrofish.jks")
+            storePassword = "macrofish"
+            keyAlias = "macrofish"
+            keyPassword = "macrofish"
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+}
+=== FILE: app/src/main/java/com/macrofish/app/Vision.kt ===
+package com.macrofish.app
+
+import android.graphics.Bitmap
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Looks at screen pixels only. All zones are fractions of the screen size
+ * (measured from phone screenshots of Fisch in landscape).
+ */
+object Vision {
+
+    class Bars(val center: Double, val half: Double, val fishX: Double, val fishSeen: Boolean)
+    class Obs(val active: Boolean, val bars: Bars?)
+
+    private fun white(f: Frame, x: Int, y: Int): Boolean =
+        minOf(f.r(x, y), f.g(x, y), f.b(x, y)) > 200
+
+    fun observe(f: Frame): Obs {
+        if (!miniActive(f)) return Obs(false, null)
+        return Obs(true, bars(f))
+    }
+
+    /** The reel minigame shows a progress bar under the main bar: two parallel white lines. */
+    fun miniActive(f: Frame): Boolean {
+        val x0 = (0.42 * f.w).toInt()
+        val x1 = (0.58 * f.w).toInt()
+        val ys = (0.86 * f.h).toInt()
+        val ye = (0.93 * f.h).toInt()
+        val rows = BooleanArray(ye - ys)
+        for (y in ys until ye) {
+            var c = 0
+            var n = 0
+            var x = x0
+            while (x < x1) {
+                if (white(f, x, y)) c++
+                n++
+                x += 6
+            }
+            rows[y - ys] = c >= 0.8 * n
+        }
+        val gmin = (0.006 * f.h).toInt().coerceAtLeast(4)
+        val gmax = (0.022 * f.h).toInt().coerceAtLeast(gmin + 2)
+        for (i in rows.indices) {
+            if (!rows[i]) continue
+            for (g in gmin..gmax) {
+                val j = i + g
+                if (j < rows.size && rows[j] && !rows[i + g / 2]) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Finds the rod bar and the fish marker on the dark track, whatever colour they are:
+     * anything that differs from the track's own colour counts. A wide run = rod bar,
+     * a thin run = fish marker.
+     */
+    fun bars(f: Frame): Bars? {
+        val y0 = (0.835 * f.h).toInt()
+        val dy = (0.012 * f.h).toInt().coerceAtLeast(2)
+        val rows = intArrayOf(y0 - dy, y0, y0 + dy)
+        val xs = (0.325 * f.w).toInt()
+        val xe = (0.675 * f.w).toInt()
+        val step = 3
+        val n = (xe - xs) / step
+        if (n <= 10) return null
+        val m = n * 3
+        val rr = IntArray(m)
+        val gg = IntArray(m)
+        val bb = IntArray(m)
+        val lum = IntArray(m)
+        for (i in 0 until n) {
+            val x = xs + i * step
+            for (k in 0 until 3) {
+                val y = rows[k]
+                val j = i * 3 + k
+                rr[j] = f.r(x, y)
+                gg[j] = f.g(x, y)
+                bb[j] = f.b(x, y)
+                lum[j] = rr[j] + gg[j] + bb[j]
+            }
+        }
+        // base colour of the track = average of the darkest quarter of the samples
+        val order = (0 until m).sortedBy { lum[it] }
+        val q = (m / 4).coerceAtLeast(1)
+        var br = 0
+        var bg = 0
+        var bbl = 0
+        for (t in 0 until q) {
+            br += rr[order[t]]
+            bg += gg[order[t]]
+            bbl += bb[order[t]]
+        }
+        br /= q
+        bg /= q
+        bbl /= q
+        val diff = BooleanArray(n)
+        for (i in 0 until n) {
+            var c = 0
+            for (k in 0 until 3) {
+                val j = i * 3 + k
+                val d = Math.abs(rr[j] - br) + Math.abs(gg[j] - bg) + Math.abs(bb[j] - bbl)
+                if (d > 70) c++
+            }
+            diff[i] = c >= 2
+        }
+        // runs of "different" samples (small gaps allowed)
+        val gapTol = ((0.004 * f.w) / step).toInt().coerceAtLeast(1)
+        val runS = ArrayList<Int>()
+        val runE = ArrayList<Int>()
+        var s = -1
+        var last = -1
+        for (i in 0 until n) {
+            if (diff[i]) {
+                if (s < 0) s = i
+                last = i
+            } else if (s >= 0 && i - last > gapTol) {
+                runS.add(s)
+                runE.add(last)
+                s = -1
+            }
+        }
+        if (s >= 0) {
+            runS.add(s)
+            runE.add(last)
+        }
+        if (runS.isEmpty()) return null
+        var bar = -1
+        for (r in runS.indices) {
+            if (bar < 0 || runE[r] - runS[r] > runE[bar] - runS[bar]) bar = r
+        }
+        val barPx = (runE[bar] - runS[bar] + 1) * step
+        if (barPx < 0.03 * f.w || runE[bar] - runS[bar] + 1 > 0.85 * n) return null
+        val center = xs + (runS[bar] + runE[bar]) / 2.0 * step
+        val half = barPx / 2.0
+
+        // fish marker: a thin run next to the bar (nearest one to the bar)
+        var fishX = -1.0
+        var bestD = Double.MAX_VALUE
+        for (r in runS.indices) {
+            if (r == bar) continue
+            val wpx = (runE[r] - runS[r] + 1) * step
+            if (wpx > 0.025 * f.w) continue
+            val cx = xs + (runS[r] + runE[r]) / 2.0 * step
+            val d = Math.abs(cx - center)
+            if (d < bestD) {
+                bestD = d
+                fishX = cx
+            }
+        }
+        var seen = fishX >= 0.0
+        if (!seen) {
+            val bl = bluishFish(f)
+            if (bl != null) {
+                fishX = bl
+                seen = true
+            }
+        }
+        return Bars(center, half, if (seen) fishX else center, seen)
+    }
+
+    /** Fallback: a thin bluish vertical line (the fish marker), if any. */
+    private fun bluishFish(f: Frame): Double? {
+        val ya = (0.812 * f.h).toInt()
+        val yb = (0.858 * f.h).toInt()
+        val ystep = ((yb - ya) / 5).coerceAtLeast(1)
+        val cols = ArrayList<Int>()
+        var x = (0.33 * f.w).toInt()
+        val xEnd = (0.67 * f.w).toInt()
+        while (x < xEnd) {
+            var c = 0
+            var cnt = 0
+            var y = ya
+            while (y <= yb) {
+                val r = f.r(x, y)
+                val g = f.g(x, y)
+                val b = f.b(x, y)
+                if (b >= r + 15 && b >= g + 5 && b > 60) c++
+                cnt++
+                y += ystep
+            }
+            if (c >= cnt - 1) cols.add(x)
+            x += 2
+        }
+        if (cols.isEmpty() || cols.size > 0.03 * f.w / 2) return null
+        return cols[cols.size / 2].toDouble()
+    }
+
+    /**
+     * The inventory window has a red-bordered square with a red X at the top right
+     * (centre ~ 0.796w, 0.301h). Many strong red pixels there = the inventory is open.
+     */
+    fun inventoryOpen(f: Frame): Boolean {
+        val x0 = (0.772 * f.w).toInt()
+        val x1 = (0.820 * f.w).toInt()
+        val y0 = (0.262 * f.h).toInt()
+        val y1 = (0.342 * f.h).toInt()
+        var red = 0
+        var n = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val r = f.r(x, y)
+                val g = f.g(x, y)
+                val b = f.b(x, y)
+                if (r > 55 && r > g + 50 && r > b + 40) red++
+                n++
+                x += 3
+            }
+            y += 3
+        }
+        return n > 0 && red.toDouble() / n > 0.07
+    }
+
+    /** Vertical cast power bar next to the character: white fill all the way up means full power. */
+    fun powerFull(f: Frame): Boolean {
+        val xc = (0.5652 * f.w).toInt()
+        val yBot = (0.632 * f.h).toInt()
+        val yTop = (0.452 * f.h).toInt()
+        var gaps = 0
+        var y = yBot
+        while (y >= yTop) {
+            var any = false
+            for (dx in -2..2) {
+                if (white(f, xc + dx, y)) any = true
+            }
+            if (any) {
+                gaps = 0
+            } else {
+                gaps++
+                if (gaps > 3) return false
+            }
+            y--
+        }
+        return true
+    }
+}
+
+/** Offline text recognition (ML Kit bundled model, no internet). */
+object Ocr {
+    private val rec by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+    private fun lev(a: String, b: String): Int {
+        var prev = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val cur = IntArray(b.length + 1)
+            cur[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            }
+            prev = cur
+        }
+        return prev[b.length]
+    }
+
+    /** SHAKE, also when OCR reads it a bit wrong (SHARE, SHAKF, SHAK...). */
+    private fun hit(s: String): Boolean {
+        val t = s.uppercase().filter { it.isLetter() }
+        if (t.length < 4 || t.length > 7) return false
+        return t.contains("SHAKE") || t.contains("SHAK") || t.contains("HAKE") || lev(t, "SHAKE") <= 1
+    }
+
+    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar. */
+    private fun allowed(fx: Float, fy: Float): Boolean {
+        if (fy < 0.10f) return false
+        if (fx < 0.27f && fy < 0.22f) return false
+        if (fy > 0.86f) return false
+        return true
+    }
+
+    /** Returns the center (x, y) of the SHAKE button text in bitmap coordinates, or null. */
+    fun findShake(bmp: Bitmap): FloatArray? {
+        val latch = CountDownLatch(1)
+        var result: Text? = null
+        rec.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener {
+                result = it
+                latch.countDown()
+            }
+            .addOnFailureListener { latch.countDown() }
+        if (!latch.await(3, TimeUnit.SECONDS)) return null
+        val t = result ?: return null
+        var best: FloatArray? = null
+        var bestH = -1
+        for (b in t.textBlocks) {
+            for (l in b.lines) {
+                var found = false
+                for (e in l.elements) {
+                    if (hit(e.text)) {
+                        val bb = e.boundingBox ?: continue
+                        if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) continue
+                        found = true
+                        if (bb.height() > bestH) {
+                            bestH = bb.height()
+                            best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
+                        }
+                    }
+                }
+                if (!found && hit(l.text)) {
+                    val bb = l.boundingBox ?: continue
+                    if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) continue
+                    if (bb.height() > bestH) {
+                        bestH = bb.height()
+                        best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
+                    }
+                }
+            }
+        }
+        return best
+    }
+}
+=== FILE: app/src/main/java/com/macrofish/app/MacroService.kt ===
+package com.macrofish.app
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+/**
+ * Accessibility service: draws the floating fish button and menu, taps/holds the screen
+ * and tells the engine which app is on screen.
+ */
+class MacroService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: MacroService? = null
+        const val ROBLOX = "com.roblox.client"
+        const val VERSION = "0.1.5-beta"
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var wm: WindowManager
+    private lateinit var prefs: SharedPreferences
+    val engine = Engine(this)
+
+    @Volatile
+    private var lastPkg: String? = null
+
+    private var bubble: View? = null
+    private var panel: View? = null
+    private var stopBar: TextView? = null
+    private var catcher: View? = null
+    private var holdMark: View? = null
+    private var editMode = false
+    private var sayView: TextView? = null
+    private var watcher: Thread? = null
+    private var wasRoblox = false
+    private var shadeHidden = false
+    private var panelSv: ScrollView? = null
+    private var savedScroll = 0
+
+    private var holdOn = false
+    private var holdGen = 0
+    private val dbgViews = arrayOfNulls<View>(6)
+    private val dbgParams = arrayOfNulls<WindowManager.LayoutParams>(6)
+    private val rndJ = Random()
+
+    // ---- touch hold (main thread only): a series of short presses ----
+    private var holdWanted = false
+    private var hx = 0f
+    private var hy = 0f
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        prefs = getSharedPreferences("mf", MODE_PRIVATE)
+        startWatcher()
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        if (e == null) return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val p = e.packageName?.toString() ?: return
+            if (p != packageName) lastPkg = p
+        }
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        engine.stop()
+        main.post { removeAll() }
+        instance = null
+        watcher = null
+        return super.onUnbind(intent)
+    }
+
+    // ---- settings ----
+    fun afkOn(): Boolean = prefs.getBoolean("afk", false)
+    fun afkMs(): Long = prefs.getInt("afkMin", 10) * 60_000L
+    fun pFail(): Double =
+        doubleArrayOf(0.40, 0.22, 0.08, 0.018)[prefs.getInt("diff", 0).coerceIn(0, 3)]
+
+    fun jumpPoint(w: Int, h: Int): Pair<Float, Float> =
+        if (prefs.getBoolean("jm", false)) {
+            Pair(prefs.getFloat("jx", 0.879f) * w, prefs.getFloat("jy", 0.87f) * h)
+        } else {
+            Pair(0.879f * w, 0.87f * h)
+        }
+
+    fun castMs(): Int = prefs.getInt("castMs", 600).coerceIn(200, 3000)
+    fun castRnd(): Boolean = prefs.getBoolean("castRnd", true)
+
+    /** Cast press length in ms: the menu value, random around it (+-0.25 s, any millisecond) if enabled. */
+    fun castDuration(): Long {
+        val base = castMs().toLong()
+        return if (castRnd()) (base + rndJ.nextInt(501) - 250).coerceIn(150L, 3250L) else base
+    }
+
+    /** Pause after a catch / loss before the next cast: menu value, +-0.3 s. */
+    fun gapMs(): Long {
+        val b = prefs.getInt("gapMs", 3000).coerceIn(1000, 10000)
+        return (b + rndJ.nextInt(601) - 300).toLong().coerceAtLeast(500L)
+    }
+
+    fun castPoint(w: Int, h: Int): Pair<Float, Float> = Pair(0.811f * w, 0.698f * h)
+
+    /** What the anti-AFK does: one or two jump presses with random pauses. Call from a worker thread. */
+    fun afkJump(w: Int, h: Int) {
+        val p = jumpPoint(w, h)
+        tap(p.first + rndJ.nextInt(13) - 6, p.second + rndJ.nextInt(13) - 6, 60L + rndJ.nextInt(51))
+        Thread.sleep(350L + rndJ.nextInt(251))
+        if (rndJ.nextBoolean()) {
+            tap(p.first + rndJ.nextInt(13) - 6, p.second + rndJ.nextInt(13) - 6, 60L + rndJ.nextInt(51))
+            Thread.sleep(300L + rndJ.nextInt(201))
+        }
+    }
+
+    /** A short message line at the top of the screen (a Toast is hidden by some phones over games). */
+    fun say(s: String) {
+        main.post {
+            removeView(sayView)
+            sayView = null
+            val sc = screen()
+            val t = TextView(this).apply {
+                text = s
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxWidth = sc[0] - dp(32)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = rounded(Color.parseColor("#E6102238"), 12)
+            }
+            val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, false).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = 0
+                y = dp(24)
+            }
+            if (addOverlay(t, p)) {
+                sayView = t
+                val ms = (2200L + s.length * 55L).coerceIn(3500L, 6500L)
+                main.postDelayed({
+                    if (sayView === t) {
+                        removeView(t)
+                        sayView = null
+                    }
+                }, ms)
+            } else {
+                Toast.makeText(applicationContext, s, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun toast(s: String) = say(s)
+
+    // ---- watches which app is on screen ----
+    // Roblox: UI shown. Notification shade / system UI: UI removed (so it never covers the shade).
+    // Screenshot tools: ignored. Any other app (home screen...): the button stays, the menu closes.
+    private fun startWatcher() {
+        if (watcher != null) return
+        val me = this
+        watcher = Thread({
+            try {
+                while (instance === me) {
+                    Thread.sleep(400)
+                    val p = foregroundPkg()
+                    if (p == null || p == packageName) continue
+                    val low = p.lowercase()
+                    if (low.contains("screenshot") || low.contains("screencap")) continue
+                    if (p == ROBLOX) {
+                        wasRoblox = true
+                        if (shadeHidden) main.post { restoreUi() }
+                    } else if (p == "com.android.systemui") {
+                        if (!shadeHidden) main.post { hideForShade() }
+                    } else {
+                        if (shadeHidden) main.post { restoreUi() }
+                        if (wasRoblox) {
+                            wasRoblox = false
+                            main.post { closePanel() }
+                        }
+                    }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }, "mf-watch").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    private fun hideForShade() {
+        shadeHidden = true
+        clearDebug()
+        closePanel()
+        removeView(bubble)
+        bubble = null
+        hideStopBar()
+    }
+
+    private fun restoreUi() {
+        shadeHidden = false
+        if (bubble == null) addBubble()
+        if (engine.running) showStopBar()
+    }
+
+    // ---- which app is on screen ----
+    fun foregroundPkg(): String? {
+        try {
+            val p = rootInActiveWindow?.packageName?.toString()
+            if (p != null) return p
+        } catch (_: Throwable) {
+        }
+        try {
+            for (w in windows) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && (w.isActive || w.isFocused)) {
+                    val p = w.root?.packageName?.toString()
+                    if (p != null) return p
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return lastPkg
+    }
+
+    // ---- gestures ----
+    private fun clampX(x: Float): Float = x.coerceIn(2f, (screen()[0] - 2).toFloat())
+    private fun clampY(y: Float): Float = y.coerceIn(2f, (screen()[1] - 2).toFloat())
+
+    private fun removeView(v: View?) {
+        if (v == null) return
+        try {
+            wm.removeView(v)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** One finger press of [dur] ms at (x, y). Blocks until the press is finished. */
+    fun tap(x: Float, y: Float, dur: Long): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        main.post {
+            val cx = clampX(x)
+            val cy = clampY(y)
+            val mark = markAdd(cx, cy)
+            if (mark != null) main.postDelayed({ removeView(mark) }, maxOf(dur, 500L))
+            val p = Path().apply { moveTo(cx, cy) }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceAtLeast(1)))
+                .build()
+            val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    ok = true
+                    latch.countDown()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    latch.countDown()
+                }
+            }, null)
+            if (!sent) latch.countDown()
+        }
+        latch.await(dur + 2000, TimeUnit.MILLISECONDS)
+        return ok
+    }
+
+    /** Real hold: ONE long press that stays down until [holdUp]. */
+    fun holdDown(x: Float, y: Float) {
+        main.post {
+            hx = clampX(x)
+            hy = clampY(y)
+            holdWanted = true
+            if (holdMark == null) holdMark = markAdd(hx, hy)
+            if (!holdOn) startLongPress()
+        }
+    }
+
+    fun holdUp() {
+        main.post { releaseNow() }
+    }
+
+    fun releaseHold() {
+        main.post { releaseNow() }
+    }
+
+    private fun startLongPress() {
+        holdOn = true
+        val gen = ++holdGen
+        val p = Path().apply { moveTo(hx, hy) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 8000))
+            .build()
+        val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                main.post {
+                    if (gen == holdGen) {
+                        if (holdWanted) startLongPress() else holdOn = false
+                    }
+                }
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                main.post {
+                    if (gen == holdGen) {
+                        if (holdWanted) startLongPress() else holdOn = false
+                    }
+                }
+            }
+        }, null)
+        if (!sent) {
+            holdOn = false
+            main.postDelayed({ if (holdWanted && !holdOn) startLongPress() }, 50)
+        }
+    }
+
+    /** Lifts the finger: a newer gesture (a 1 ms tap) cancels the long press at once. */
+    private fun releaseNow() {
+        holdWanted = false
+        removeView(holdMark)
+        holdMark = null
+        if (holdOn) {
+            holdGen++
+            holdOn = false
+            val p = Path().apply { moveTo(hx, hy) }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, 1))
+                .build()
+            dispatchGesture(g, null, null)
+        }
+    }
+
+    // ---- "what the macro sees" dots over the bar ----
+    fun autoCast(): Boolean = prefs.getBoolean("autoCast", true)
+    fun autoShake(): Boolean = prefs.getBoolean("autoShake", true)
+    fun autoMini(): Boolean = prefs.getBoolean("autoMini", true)
+    fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
+
+    /** xs: track left, track right, rod left, rod right, rod centre, fish (NaN = not seen). null = clear. */
+    fun debug(xs: FloatArray?, h: Int) {
+        main.post {
+            val colors = intArrayOf(
+                Color.YELLOW, Color.YELLOW, Color.GREEN, Color.GREEN, Color.CYAN, Color.RED
+            )
+            for (i in 0 until 6) {
+                val x = if (xs == null) Float.NaN else xs[i]
+                if (x.isNaN()) {
+                    removeView(dbgViews[i])
+                    dbgViews[i] = null
+                    continue
+                }
+                val r = dp(if (i == 5) 13 else 9)
+                val y = h * (if (i == 5) 0.72f else 0.77f)
+                val v0 = dbgViews[i]
+                if (v0 == null) {
+                    val v = View(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(colors[i])
+                            setStroke(dp(2), Color.BLACK)
+                        }
+                    }
+                    val p = lp(r * 2, r * 2, false)
+                    p.x = (x - r).toInt()
+                    p.y = (y - r).toInt()
+                    if (addOverlay(v, p)) {
+                        dbgViews[i] = v
+                        dbgParams[i] = p
+                    }
+                } else {
+                    val p = dbgParams[i] ?: continue
+                    p.x = (x - r).toInt()
+                    p.y = (y - r).toInt()
+                    try {
+                        wm.updateViewLayout(v0, p)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun clearDebug() {
+        for (i in 0 until 6) {
+            removeView(dbgViews[i])
+            dbgViews[i] = null
+        }
+    }
+
+    // ---- macro on/off ----
+    fun startMacro() {
+        if (ProjectionService.instance == null) {
+            say("Запись экрана отключилась. Разреши её снова: выбери «Весь экран» и «Начать».")
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Throwable) {
+            }
+            return
+        }
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch в Roblox, потом включайте макрос.")
+            return
+        }
+        if (engine.running) return
+        closePanel()
+        showStopBar()
+        engine.start()
+    }
+
+    fun stopMacro() {
+        engine.stop()
+    }
+
+    fun onEngineStopped() {
+        main.post {
+            if (!editMode) hideStopBar()
+            if (panel != null) openPanel()
+        }
+    }
+
+    // ---- UI helpers ----
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    @Suppress("DEPRECATION")
+    private fun screen(): IntArray {
+        val dm = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(dm)
+        return intArrayOf(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun rounded(color: Int, r: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(r).toFloat()
+        }
+
+    /** Accessibility overlay window (needs no extra permission). */
+    private fun lp(w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val p = WindowManager.LayoutParams(
+            w, h,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        )
+        p.gravity = Gravity.TOP or Gravity.START
+        if (Build.VERSION.SDK_INT >= 28) {
+            p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        return p
+    }
+
+    private fun addOverlay(v: View, p: WindowManager.LayoutParams): Boolean =
+        try {
+            wm.addView(v, p)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+
+    private fun attachDrag(
+        v: View, p: WindowManager.LayoutParams, kx: String, ky: String,
+        canDrag: () -> Boolean, onClick: () -> Unit
+    ) {
+        var dx = 0f
+        var dy = 0f
+        var sx = 0
+        var sy = 0
+        var moved = false
+        v.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dx = e.rawX
+                    dy = e.rawY
+                    sx = p.x
+                    sy = p.y
+                    moved = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val mx = (e.rawX - dx).toInt()
+                    val my = (e.rawY - dy).toInt()
+                    if (canDrag() && (abs(mx) > dp(6) || abs(my) > dp(6))) moved = true
+                    if (moved) {
+                        p.x = sx + mx
+                        p.y = sy + my
+                        try {
+                            wm.updateViewLayout(v, p)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) prefs.edit().putInt(kx, p.x).putInt(ky, p.y).apply() else onClick()
+                }
+            }
+            true
+        }
+    }
+
+    // ---- tap marks (circle where the macro presses) ----
+    private fun markAdd(x: Float, y: Float): View? {
+        if (!prefs.getBoolean("marks", true)) return null
+        val r = dp(22)
+        val v = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(70, 155, 92, 255))
+                setStroke(dp(3), Color.argb(230, 180, 140, 255))
+            }
+        }
+        val p = lp(r * 2, r * 2, false).apply {
+            this.x = (x - r).toInt()
+            this.y = (y - r).toInt()
+        }
+        return if (addOverlay(v, p)) v else null
+    }
+
+    // ---- floating fish button ----
+    fun showUi() {
+        main.post {
+            if (bubble == null) addBubble()
+            say("MacroFish готов. Откройте Fisch и нажмите на рыбку.")
+        }
+    }
+
+    private fun addBubble() {
+        val t = ImageView(this).apply {
+            setImageResource(R.drawable.ic_bubble)
+        }
+        val p = lp(dp(52), dp(52)).apply {
+            x = prefs.getInt("bx2", 0)
+            y = prefs.getInt("by2", dp(110))
+        }
+        attachDrag(t, p, "bx2", "by2", { true }) { if (panel == null) openPanel() else closePanel() }
+        if (addOverlay(t, p)) bubble = t
+    }
+
+    private fun label(text: String, size: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+    private fun btn(text: String, color: Int, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = rounded(color, 10)
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+    private fun openPanel() {
+        closePanel()
+        val b = bubble ?: return
+        val bl = b.layoutParams as WindowManager.LayoutParams
+        val s = screen()
+        val grey = Color.parseColor("#33506E")
+        val green = Color.parseColor("#2E7D32")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            background = rounded(Color.parseColor("#F2102238"), 14)
+        }
+        col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
+        col.addView(
+            if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
+            else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
+        )
+        col.addView(label("Сложность: Новичок", 13f, Color.parseColor("#B8C7D9")))
+
+        col.addView(btn("Авто-заброс: " + if (autoCast()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("autoCast", !autoCast()).apply()
+            openPanel()
+        })
+        col.addView(btn("Авто-SHAKE: " + if (autoShake()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("autoShake", !autoShake()).apply()
+            openPanel()
+        })
+        col.addView(btn("Авто-ловля рыбы: " + if (autoMini()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("autoMini", !autoMini()).apply()
+            openPanel()
+        })
+        col.addView(btn("Показывать, что видит макрос: " + if (dbgOn()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("dbg", !dbgOn()).apply()
+            if (dbgOn()) say("Жёлтые: края дорожки. Зелёные: края удочки. Голубая: центр удочки. Красная: рыба.") else clearDebug()
+            openPanel()
+        })
+
+        val afk = afkOn()
+        col.addView(btn("Анти-АФК: " + if (afk) "включён" else "выключен", grey) {
+            prefs.edit().putBoolean("afk", !afk).apply()
+            openPanel()
+        })
+        val m = prefs.getInt("afkMin", 10)
+        col.addView(label("Прыжок каждые (минут):", 12f, Color.parseColor("#B8C7D9")))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        for (v in intArrayOf(5, 10, 15, 20)) {
+            val chip = TextView(this).apply {
+                text = "$v"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
+                background = rounded(if (v == m) green else grey, 10)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(4) }
+                setOnClickListener {
+                    prefs.edit().putInt("afkMin", v).apply()
+                    if (v == 20) say("При 20 минутах макрос может не успеть прыгнуть, и вас кикнет за бездействие.")
+                    openPanel()
+                }
+            }
+            row.addView(chip)
+        }
+        col.addView(row)
+        col.addView(btn("Тест анти-АФК", grey) { testAfk() })
+
+        // cast press length
+        val cm = castMs()
+        col.addView(label("Заброс: " + String.format(Locale.US, "%.2f", cm / 1000.0) + " с", 13f, Color.parseColor("#B8C7D9")))
+        val crow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        fun stepBtn(text: String, key: String, def: Int, delta: Int, lo: Int, hi: Int): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(8))
+            background = rounded(grey, 10)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(4) }
+            setOnClickListener {
+                prefs.edit().putInt(key, (prefs.getInt(key, def) + delta).coerceIn(lo, hi)).apply()
+                openPanel()
+            }
+        }
+        crow.addView(stepBtn("−", "castMs", 600, -50, 200, 3000))
+        crow.addView(stepBtn("+", "castMs", 600, 50, 200, 3000))
+        col.addView(crow)
+        val cr = castRnd()
+        col.addView(btn("Случайное время заброса: " + if (cr) "да" else "нет", grey) {
+            prefs.edit().putBoolean("castRnd", !cr).apply()
+            openPanel()
+        })
+        if (!engine.running) col.addView(btn("Тест заброса", grey) { testCast() })
+
+        // pause after a fish
+        val gm = prefs.getInt("gapMs", 3000)
+        col.addView(label("Пауза после рыбы: " + String.format(Locale.US, "%.1f", gm / 1000.0) + " с", 13f, Color.parseColor("#B8C7D9")))
+        val grow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        grow.addView(stepBtn("−", "gapMs", 3000, -500, 1000, 10000))
+        grow.addView(stepBtn("+", "gapMs", 3000, 500, 1000, 10000))
+        col.addView(grow)
+
+        val jm = prefs.getBoolean("jm", false)
+        col.addView(btn(if (jm) "Кнопка прыжка: ваша (задать заново)" else "Кнопка прыжка: стандартная (задать)", grey) {
+            pickJump()
+        })
+        if (jm) {
+            col.addView(btn("Сбросить кнопку прыжка", grey) {
+                prefs.edit().putBoolean("jm", false).apply()
+                openPanel()
+            })
+        }
+        col.addView(
+            btn(if (editMode) "✔ Готово, кнопка на месте" else "Переместить кнопку «Выключить»", grey) {
+                editMode = !editMode
+                if (editMode) showStopBar() else if (!engine.running) hideStopBar()
+                updateStopBarText()
+                openPanel()
+            }
+        )
+        val marks = prefs.getBoolean("marks", true)
+        col.addView(btn("Показывать нажатия: " + if (marks) "да" else "нет", grey) {
+            prefs.edit().putBoolean("marks", !marks).apply()
+            openPanel()
+        })
+        col.addView(
+            label(
+                "Макрос не читерский (только смотрит на экран и нажимает), но бан всё равно возможен. Используйте на свой риск.",
+                11f, Color.parseColor("#8FA3B8")
+            )
+        )
+        col.addView(btn("Закрыть меню", grey) { closePanel() })
+        col.addView(btn("Выйти из MacroFish", Color.parseColor("#6D2B2B")) { exitAll() })
+
+        val sv = ScrollView(this).apply { addView(col) }
+        val pw = dp(270)
+        val ph = minOf(dp(460), s[1] - dp(24))
+        val p = lp(pw, ph).apply {
+            x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
+            y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
+        }
+        if (addOverlay(sv, p)) {
+            panel = sv
+            panelSv = sv
+            val keep = savedScroll
+            sv.post { sv.scrollTo(0, keep) }
+        }
+    }
+
+    private fun closePanel() {
+        panelSv?.let { savedScroll = it.scrollY }
+        removeView(panel)
+        panel = null
+        panelSv = null
+    }
+
+    // ---- big "stop" button ----
+    private fun showStopBar() {
+        if (stopBar != null) return
+        val s = screen()
+        val t = TextView(this).apply {
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#E6C62828"), 14)
+        }
+        val p = lp(dp(260), dp(56)).apply {
+            x = prefs.getInt("sx", (s[0] - dp(260)) / 2)
+            y = prefs.getInt("sy", (s[1] * 0.16f).toInt())
+        }
+        attachDrag(t, p, "sx", "sy", { editMode }) { if (!editMode) stopMacro() }
+        if (addOverlay(t, p)) {
+            stopBar = t
+            updateStopBarText()
+        }
+    }
+
+    private fun updateStopBarText() {
+        stopBar?.text = if (editMode) "↔ ПЕРЕТАЩИ МЕНЯ" else "■ ВЫКЛЮЧИТЬ"
+    }
+
+    private fun hideStopBar() {
+        removeView(stopBar)
+        stopBar = null
+    }
+
+    // ---- tests (only while Roblox is on screen, so nothing else gets tapped) ----
+    private fun testCast() {
+        if (engine.running) return
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch, потом жмите тест.")
+            return
+        }
+        val sc = screen()
+        val p = castPoint(sc[0], sc[1])
+        val d = castMs().toLong()
+        Thread { tap(p.first, p.second, d) }.start()
+    }
+
+    private fun testAfk() {
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch, потом жмите тест.")
+            return
+        }
+        val sc = screen()
+        Thread { afkJump(sc[0], sc[1]) }.start()
+    }
+
+    // ---- manual jump button ----
+    private fun pickJump() {
+        closePanel()
+        val v = TextView(this).apply {
+            text = "Нажмите на экран там, где находится кнопка прыжка"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#99000000"))
+        }
+        val p = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            x = 0
+            y = 0
+        }
+        v.setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_UP) {
+                val s = screen()
+                prefs.edit().putBoolean("jm", true)
+                    .putFloat("jx", e.rawX / s[0]).putFloat("jy", e.rawY / s[1]).apply()
+                removeView(v)
+                catcher = null
+                say("Кнопка прыжка сохранена")
+            }
+            true
+        }
+        if (addOverlay(v, p)) catcher = v
+    }
+
+    private fun removeAll() {
+        closePanel()
+        hideStopBar()
+        removeView(bubble)
+        removeView(catcher)
+        removeView(holdMark)
+        removeView(sayView)
+        sayView = null
+        clearDebug()
+        bubble = null
+        catcher = null
+        holdMark = null
+        editMode = false
+    }
+
+    private fun exitAll() {
+        engine.stop()
+        removeAll()
+        stopService(Intent(this, ProjectionService::class.java))
+        say("MacroFish выключен. Чтобы вернуть меню, откройте приложение.")
+    }
+}
