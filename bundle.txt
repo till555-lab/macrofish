@@ -1,0 +1,2391 @@
+=== FILE: README.md ===
+# macrofish
+
+MacroFish: private on-device helper for Roblox Fisch (Android). Version 0.1.2-beta.
+=== FILE: app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.macrofish.app"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.macrofish.app"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 3
+        versionName = "0.1.2-beta"
+    }
+
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("macrofish.jks")
+            storePassword = "macrofish"
+            keyAlias = "macrofish"
+            keyPassword = "macrofish"
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("fixed")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+}
+=== FILE: app/src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <!-- MacroFish works fully offline: strip INTERNET if any library adds it -->
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:label="MacroFish"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".ProjectionService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".MacroService"
+            android:exported="true"
+            android:label="MacroFish"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+    </application>
+</manifest>
+=== FILE: app/src/main/java/com/macrofish/app/Engine.kt ===
+package com.macrofish.app
+
+import java.util.Random
+
+/**
+ * The macro loop: cast -> tap SHAKE -> hold/release to keep the fish marker
+ * inside the rod bar -> repeat. Only looks at the screen and taps, like a person.
+ */
+class Engine(private val svc: MacroService) {
+
+    @Volatile
+    var running = false
+    private var thread: Thread? = null
+    private val rnd = Random()
+    private var fgAt = 0L
+
+    private fun now() = System.currentTimeMillis()
+    private fun rr(a: Int, b: Int) = a + rnd.nextInt(b - a + 1)
+    private fun jit(v: Int) = (rnd.nextInt(2 * v + 1) - v).toFloat()
+    private fun nap(ms: Long) {
+        Thread.sleep(ms)
+    }
+
+    fun start() {
+        if (running) return
+        running = true
+        fgAt = 0L
+        thread = Thread({
+            try {
+                loop()
+            } catch (_: InterruptedException) {
+            } catch (e: Throwable) {
+                svc.toast("Ошибка: " + e.javaClass.simpleName + " " + (e.message ?: ""))
+            } finally {
+                running = false
+                svc.releaseHold()
+                svc.onEngineStopped()
+            }
+        }, "macrofish").also { it.start() }
+    }
+
+    fun stop() {
+        running = false
+        thread?.interrupt()
+        svc.releaseHold()
+    }
+
+    /** Stops by itself the moment Roblox is not the app on screen. */
+    private fun alive(): Boolean {
+        if (!running) return false
+        val t = now()
+        if (t - fgAt > 250) {
+            fgAt = t
+            val p = svc.foregroundPkg()
+            if (p != null && p != MacroService.ROBLOX) {
+                svc.toast("Roblox закрыт или свёрнут. Макрос остановлен.")
+                running = false
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun pause(a: Int, b: Int) {
+        var left = rr(a, b).toLong()
+        while (left > 0 && alive()) {
+            val s = minOf(left, 120L)
+            nap(s)
+            left -= s
+        }
+    }
+
+    private fun loop() {
+        val proj = ProjectionService.instance
+        if (proj == null) {
+            svc.toast("Нет записи экрана. Откройте MacroFish заново.")
+            return
+        }
+        var fails = 0
+        var nextAfk = now() + svc.afkMs()
+        while (alive()) {
+            if (!proj.ensureDisplay()) {
+                svc.toast("Не удалось начать запись экрана.")
+                return
+            }
+            if (svc.afkOn() && now() >= nextAfk) {
+                jump(proj)
+                nextAfk = now() + svc.afkMs()
+            }
+            cast(proj)
+            if (!alive()) break
+            if (waitShake(proj)) {
+                fails = 0
+                minigame(proj)
+                pause(1600, 2600)
+            } else {
+                if (!alive()) break
+                fails++
+                if (fails >= 4) {
+                    svc.toast("Не вижу воды: кнопка SHAKE не появляется. Макрос остановлен.")
+                    return
+                }
+                reelIn(proj)
+                pause(1200, 1800)
+            }
+        }
+    }
+
+    private fun castPoint(proj: ProjectionService): FloatArray {
+        val p = svc.castPoint(proj.w, proj.h)
+        return floatArrayOf(p.first + jit(8), p.second + jit(8))
+    }
+
+    /** One long press on the cast button. Length comes from the menu (random around it if enabled). */
+    private fun cast(proj: ProjectionService) {
+        val p = castPoint(proj)
+        svc.tap(p[0], p[1], svc.castDuration())
+        pause(700, 1000)
+    }
+
+    private fun reelIn(proj: ProjectionService) {
+        val p = castPoint(proj)
+        svc.tap(p[0], p[1], rr(50, 90).toLong())
+    }
+
+    private fun jump(proj: ProjectionService) {
+        svc.afkJump(proj.w, proj.h)
+    }
+
+    /** Taps SHAKE (found by its text) until the reel minigame shows up. */
+    private fun waitShake(proj: ProjectionService): Boolean {
+        val t0 = now()
+        var shakes = 0
+        var lastSeen = now()
+        var miss = 0
+        var lastX = -100f
+        var lastY = -100f
+        while (alive()) {
+            val obs = proj.withFrame { Vision.observe(it) }
+            if (obs != null && obs.active) return true
+            // every third miss look closer (bigger picture, slower but sharper)
+            val scale = if (miss % 3 == 2) 0.75f else 0.45f
+            val bmp = proj.withFrame { it.toBitmap(scale) }
+            var px = -1f
+            var py = -1f
+            if (bmp != null) {
+                val k = proj.w.toFloat() / bmp.width
+                val p = Ocr.findShake(bmp)
+                if (p != null) {
+                    px = p[0] * k
+                    py = p[1] * k
+                }
+                bmp.recycle()
+            }
+            if (px >= 0f) {
+                var ox = jit(5)
+                var oy = jit(5)
+                // same spot again and the button did not react: try a slightly different point
+                if (Math.abs(px - lastX) < 12f && Math.abs(py - lastY) < 12f) {
+                    ox += jit(22)
+                    oy += jit(22)
+                }
+                svc.tap(px + ox, py + oy, rr(45, 95).toLong())
+                lastX = px
+                lastY = py
+                shakes++
+                miss = 0
+                lastSeen = now()
+                pause(180, 300)
+                continue
+            }
+            miss++
+            if (shakes == 0 && now() - t0 > 14000) return false
+            if (shakes > 0 && now() - lastSeen > 4500) return false
+            nap(80)
+        }
+        return false
+    }
+
+    /**
+     * Keeps the rod bar under the fish marker: hold = bar goes right, release = bar goes left.
+     * If the bar cannot be seen, it presses at random for a while until it finds it again.
+     */
+    private fun minigame(proj: ProjectionService) {
+        val t0 = now()
+        val slipAtInit = if (rnd.nextDouble() < svc.pFail()) t0 + rr(2500, 6500) else Long.MAX_VALUE
+        var slipAt = slipAtInit
+        var slipUntil = 0L
+        val hx = proj.w * 0.70f + jit(12)
+        val hy = proj.h * 0.30f + jit(12)
+        var holding = false
+        var want = false
+        var lastC = -1.0
+        var lastT = 0L
+        var inactiveSince = 0L
+        var noBarsSince = 0L
+        var swapAt = 0L
+        var lastFish = -1.0
+        var lastFishT = 0L
+
+        while (alive() && now() - t0 < 90_000) {
+            val obs = proj.withFrame { Vision.observe(it) }
+            val t = now()
+            if (obs == null) {
+                nap(40)
+                continue
+            }
+            if (!obs.active) {
+                if (inactiveSince == 0L) inactiveSince = t
+                if (t - inactiveSince > 700) break
+                nap(40)
+                continue
+            }
+            inactiveSince = 0L
+            val bars = obs.bars
+            var wantNow: Boolean
+            if (bars == null) {
+                // lost the bar (boss covers it?): after a short wait press at random to catch on again
+                if (noBarsSince == 0L) noBarsSince = t
+                if (t - noBarsSince < 350) {
+                    nap(40)
+                    continue
+                }
+                if (t >= swapAt) {
+                    want = !want
+                    swapAt = t + rr(120, 320)
+                }
+                wantNow = want
+                lastC = -1.0
+            } else {
+                noBarsSince = 0L
+                val c = bars.center
+                val dt = (t - lastT) / 1000.0
+                val vel = if (lastC >= 0 && dt > 0.0 && dt < 0.4) (c - lastC) / dt else 0.0
+                lastC = c
+                lastT = t
+                if (bars.fishSeen) {
+                    lastFish = bars.fishX
+                    lastFishT = t
+                }
+                val known = bars.fishSeen || (lastFish >= 0 && t - lastFishT < 500)
+                if (!known) {
+                    // fish is not visible (inside the bar / hidden): hover with short alternating presses
+                    if (t >= swapAt) {
+                        want = !want
+                        swapAt = t + rr(90, 170)
+                    }
+                    wantNow = want
+                } else {
+                    val fx = if (bars.fishSeen) bars.fishX else lastFish
+                    val pred = c + vel * 0.12
+                    val th = bars.half * 0.12
+                    wantNow = if (pred < fx - th) true else if (pred > fx + th) false else want
+                }
+
+                // "beginner" slips: now and then the macro gets distracted and loses the fish
+                if (t >= slipAt) {
+                    if (slipUntil == 0L) slipUntil = t + rr(2500, 4000)
+                    if (t < slipUntil) wantNow = !wantNow else slipAt = Long.MAX_VALUE
+                }
+                if (rnd.nextInt(100) < 3) wantNow = want
+            }
+            want = wantNow
+
+            if (wantNow && !holding) {
+                svc.holdDown(hx, hy)
+                holding = true
+            } else if (!wantNow && holding) {
+                svc.holdUp()
+                holding = false
+            }
+            nap(rr(25, 45).toLong())
+        }
+        svc.holdUp()
+    }
+}
+=== FILE: app/src/main/java/com/macrofish/app/MacroService.kt ===
+package com.macrofish.app
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+import java.util.Random
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+
+/**
+ * Accessibility service: draws the floating fish button and menu, taps/holds the screen
+ * and tells the engine which app is on screen.
+ */
+class MacroService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: MacroService? = null
+        const val ROBLOX = "com.roblox.client"
+        const val VERSION = "0.1.2-beta"
+    }
+
+    private val main = Handler(Looper.getMainLooper())
+    private lateinit var wm: WindowManager
+    private lateinit var prefs: SharedPreferences
+    val engine = Engine(this)
+
+    @Volatile
+    private var lastPkg: String? = null
+
+    private var bubble: View? = null
+    private var panel: View? = null
+    private var stopBar: TextView? = null
+    private var catcher: View? = null
+    private var holdMark: View? = null
+    private var editMode = false
+    private var sayView: TextView? = null
+    private var watcher: Thread? = null
+    private var wasRoblox = false
+    private val rndJ = Random()
+
+    // ---- touch hold (main thread only): a series of short presses ----
+    private var holdWanted = false
+    private var pulsing = false
+    private var hx = 0f
+    private var hy = 0f
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        prefs = getSharedPreferences("mf", MODE_PRIVATE)
+        startWatcher()
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {
+        if (e == null) return
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val p = e.packageName?.toString() ?: return
+            if (p != packageName) lastPkg = p
+        }
+    }
+
+    override fun onInterrupt() {}
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        engine.stop()
+        main.post { removeAll() }
+        instance = null
+        watcher = null
+        return super.onUnbind(intent)
+    }
+
+    // ---- settings ----
+    fun afkOn(): Boolean = prefs.getBoolean("afk", false)
+    fun afkMs(): Long = prefs.getInt("afkMin", 10) * 60_000L
+    fun pFail(): Double =
+        doubleArrayOf(0.40, 0.22, 0.08, 0.018)[prefs.getInt("diff", 0).coerceIn(0, 3)]
+
+    fun jumpPoint(w: Int, h: Int): Pair<Float, Float> =
+        if (prefs.getBoolean("jm", false)) {
+            Pair(prefs.getFloat("jx", 0.879f) * w, prefs.getFloat("jy", 0.87f) * h)
+        } else {
+            Pair(0.879f * w, 0.87f * h)
+        }
+
+    fun castMs(): Int = prefs.getInt("castMs", 600).coerceIn(200, 3000)
+    fun castRnd(): Boolean = prefs.getBoolean("castRnd", true)
+
+    /** Cast press length in ms: the menu value, random around it (+-0.25 s, any millisecond) if enabled. */
+    fun castDuration(): Long {
+        val base = castMs().toLong()
+        return if (castRnd()) (base + rndJ.nextInt(501) - 250).coerceIn(150L, 3250L) else base
+    }
+
+    fun castPoint(w: Int, h: Int): Pair<Float, Float> = Pair(0.811f * w, 0.698f * h)
+
+    /** What the anti-AFK does: one or two jump presses with random pauses. Call from a worker thread. */
+    fun afkJump(w: Int, h: Int) {
+        val p = jumpPoint(w, h)
+        tap(p.first + rndJ.nextInt(13) - 6, p.second + rndJ.nextInt(13) - 6, 60L + rndJ.nextInt(51))
+        Thread.sleep(350L + rndJ.nextInt(251))
+        if (rndJ.nextBoolean()) {
+            tap(p.first + rndJ.nextInt(13) - 6, p.second + rndJ.nextInt(13) - 6, 60L + rndJ.nextInt(51))
+            Thread.sleep(300L + rndJ.nextInt(201))
+        }
+    }
+
+    /** A short message line at the top of the screen (a Toast is hidden by some phones over games). */
+    fun say(s: String) {
+        main.post {
+            removeView(sayView)
+            sayView = null
+            val sc = screen()
+            val t = TextView(this).apply {
+                text = s
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                maxWidth = sc[0] - dp(32)
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = rounded(Color.parseColor("#E6102238"), 12)
+            }
+            val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, false).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                x = 0
+                y = dp(24)
+            }
+            if (addOverlay(t, p)) {
+                sayView = t
+                val ms = (2200L + s.length * 55L).coerceIn(3500L, 6500L)
+                main.postDelayed({
+                    if (sayView === t) {
+                        removeView(t)
+                        sayView = null
+                    }
+                }, ms)
+            } else {
+                Toast.makeText(applicationContext, s, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun toast(s: String) = say(s)
+
+    // ---- watches which app is on screen: leaving Roblox closes the menu ----
+    private fun startWatcher() {
+        if (watcher != null) return
+        val me = this
+        watcher = Thread({
+            try {
+                while (instance === me) {
+                    Thread.sleep(400)
+                    val p = foregroundPkg()
+                    if (p == null || p == packageName) continue
+                    if (p == ROBLOX) {
+                        wasRoblox = true
+                    } else if (wasRoblox) {
+                        wasRoblox = false
+                        main.post { closePanel() }
+                    }
+                }
+            } catch (_: InterruptedException) {
+            }
+        }, "mf-watch").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    // ---- which app is on screen ----
+    fun foregroundPkg(): String? {
+        try {
+            val p = rootInActiveWindow?.packageName?.toString()
+            if (p != null) return p
+        } catch (_: Throwable) {
+        }
+        try {
+            for (w in windows) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION && (w.isActive || w.isFocused)) {
+                    val p = w.root?.packageName?.toString()
+                    if (p != null) return p
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return lastPkg
+    }
+
+    // ---- gestures ----
+    private fun clampX(x: Float): Float = x.coerceIn(2f, (screen()[0] - 2).toFloat())
+    private fun clampY(y: Float): Float = y.coerceIn(2f, (screen()[1] - 2).toFloat())
+
+    private fun removeView(v: View?) {
+        if (v == null) return
+        try {
+            wm.removeView(v)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** One finger press of [dur] ms at (x, y). Blocks until the press is finished. */
+    fun tap(x: Float, y: Float, dur: Long): Boolean {
+        val latch = CountDownLatch(1)
+        var ok = false
+        main.post {
+            val cx = clampX(x)
+            val cy = clampY(y)
+            val mark = markAdd(cx, cy)
+            if (mark != null) main.postDelayed({ removeView(mark) }, maxOf(dur, 500L))
+            val p = Path().apply { moveTo(cx, cy) }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceAtLeast(1)))
+                .build()
+            val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    ok = true
+                    latch.countDown()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    latch.countDown()
+                }
+            }, null)
+            if (!sent) latch.countDown()
+        }
+        latch.await(dur + 2000, TimeUnit.MILLISECONDS)
+        return ok
+    }
+
+    fun holdDown(x: Float, y: Float) {
+        main.post {
+            hx = clampX(x)
+            hy = clampY(y)
+            holdWanted = true
+            if (holdMark == null) holdMark = markAdd(hx, hy)
+            if (!pulsing) pulse()
+        }
+    }
+
+    fun holdUp() {
+        main.post { holdWanted = false }
+    }
+
+    fun releaseHold() {
+        main.post { holdWanted = false }
+    }
+
+    /** Presses for 110 ms, then again, until [holdWanted] turns false. */
+    private fun pulse() {
+        if (!holdWanted) {
+            pulsing = false
+            removeView(holdMark)
+            holdMark = null
+            return
+        }
+        pulsing = true
+        val p = Path().apply { moveTo(hx, hy) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 110))
+            .build()
+        val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                main.post { pulse() }
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                main.postDelayed({ pulse() }, 30)
+            }
+        }, null)
+        if (!sent) main.postDelayed({ pulse() }, 50)
+    }
+
+    // ---- macro on/off ----
+    fun startMacro() {
+        if (ProjectionService.instance == null) {
+            toast("Нет записи экрана. Откройте MacroFish заново.")
+            return
+        }
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch в Roblox, потом включайте макрос.")
+            return
+        }
+        if (engine.running) return
+        closePanel()
+        showStopBar()
+        engine.start()
+    }
+
+    fun stopMacro() {
+        engine.stop()
+    }
+
+    fun onEngineStopped() {
+        main.post {
+            if (!editMode) hideStopBar()
+            if (panel != null) openPanel()
+        }
+    }
+
+    // ---- UI helpers ----
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    @Suppress("DEPRECATION")
+    private fun screen(): IntArray {
+        val dm = DisplayMetrics()
+        wm.defaultDisplay.getRealMetrics(dm)
+        return intArrayOf(dm.widthPixels, dm.heightPixels)
+    }
+
+    private fun rounded(color: Int, r: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(r).toFloat()
+        }
+
+    /** Accessibility overlay window (needs no extra permission). */
+    private fun lp(w: Int, h: Int, touchable: Boolean = true): WindowManager.LayoutParams {
+        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (!touchable) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        val p = WindowManager.LayoutParams(
+            w, h,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT
+        )
+        p.gravity = Gravity.TOP or Gravity.START
+        if (Build.VERSION.SDK_INT >= 28) {
+            p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        return p
+    }
+
+    private fun addOverlay(v: View, p: WindowManager.LayoutParams): Boolean =
+        try {
+            wm.addView(v, p)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+
+    private fun attachDrag(
+        v: View, p: WindowManager.LayoutParams, kx: String, ky: String,
+        canDrag: () -> Boolean, onClick: () -> Unit
+    ) {
+        var dx = 0f
+        var dy = 0f
+        var sx = 0
+        var sy = 0
+        var moved = false
+        v.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dx = e.rawX
+                    dy = e.rawY
+                    sx = p.x
+                    sy = p.y
+                    moved = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val mx = (e.rawX - dx).toInt()
+                    val my = (e.rawY - dy).toInt()
+                    if (canDrag() && (abs(mx) > dp(6) || abs(my) > dp(6))) moved = true
+                    if (moved) {
+                        p.x = sx + mx
+                        p.y = sy + my
+                        try {
+                            wm.updateViewLayout(v, p)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (moved) prefs.edit().putInt(kx, p.x).putInt(ky, p.y).apply() else onClick()
+                }
+            }
+            true
+        }
+    }
+
+    // ---- tap marks (circle where the macro presses) ----
+    private fun markAdd(x: Float, y: Float): View? {
+        if (!prefs.getBoolean("marks", true)) return null
+        val r = dp(22)
+        val v = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(70, 155, 92, 255))
+                setStroke(dp(3), Color.argb(230, 180, 140, 255))
+            }
+        }
+        val p = lp(r * 2, r * 2, false).apply {
+            this.x = (x - r).toInt()
+            this.y = (y - r).toInt()
+        }
+        return if (addOverlay(v, p)) v else null
+    }
+
+    // ---- floating fish button ----
+    fun showUi() {
+        main.post {
+            if (bubble == null) addBubble()
+            say("MacroFish готов. Откройте Fisch и нажмите на рыбку.")
+        }
+    }
+
+    private fun addBubble() {
+        val t = ImageView(this).apply {
+            setImageResource(R.drawable.ic_bubble)
+        }
+        val p = lp(dp(52), dp(52)).apply {
+            x = prefs.getInt("bx2", 0)
+            y = prefs.getInt("by2", dp(110))
+        }
+        attachDrag(t, p, "bx2", "by2", { true }) { if (panel == null) openPanel() else closePanel() }
+        if (addOverlay(t, p)) bubble = t
+    }
+
+    private fun label(text: String, size: Float, color: Int, bold: Boolean = false): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+    private fun btn(text: String, color: Int, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = rounded(color, 10)
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+
+    private fun openPanel() {
+        closePanel()
+        val b = bubble ?: return
+        val bl = b.layoutParams as WindowManager.LayoutParams
+        val s = screen()
+        val grey = Color.parseColor("#33506E")
+        val green = Color.parseColor("#2E7D32")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            background = rounded(Color.parseColor("#F2102238"), 14)
+        }
+        col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
+        col.addView(
+            if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
+            else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
+        )
+        col.addView(label("Сложность: Новичок", 13f, Color.parseColor("#B8C7D9")))
+
+        val afk = afkOn()
+        col.addView(btn("Анти-АФК: " + if (afk) "включён" else "выключен", grey) {
+            prefs.edit().putBoolean("afk", !afk).apply()
+            openPanel()
+        })
+        val m = prefs.getInt("afkMin", 10)
+        col.addView(label("Прыжок каждые (минут):", 12f, Color.parseColor("#B8C7D9")))
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        for (v in intArrayOf(5, 10, 15, 20)) {
+            val chip = TextView(this).apply {
+                text = "$v"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
+                background = rounded(if (v == m) green else grey, 10)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(4) }
+                setOnClickListener {
+                    prefs.edit().putInt("afkMin", v).apply()
+                    if (v == 20) say("При 20 минутах макрос может не успеть прыгнуть, и вас кикнет за бездействие.")
+                    openPanel()
+                }
+            }
+            row.addView(chip)
+        }
+        col.addView(row)
+        col.addView(btn("Тест анти-АФК", grey) { testAfk() })
+
+        // cast press length
+        val cm = castMs()
+        col.addView(label("Заброс: " + String.format(Locale.US, "%.2f", cm / 1000.0) + " с", 13f, Color.parseColor("#B8C7D9")))
+        val crow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        fun stepBtn(text: String, delta: Int): TextView = TextView(this).apply {
+            this.text = text
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, dp(8))
+            background = rounded(grey, 10)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { marginEnd = dp(4) }
+            setOnClickListener {
+                prefs.edit().putInt("castMs", (castMs() + delta).coerceIn(200, 3000)).apply()
+                openPanel()
+            }
+        }
+        crow.addView(stepBtn("−", -50))
+        crow.addView(stepBtn("+", 50))
+        col.addView(crow)
+        val cr = castRnd()
+        col.addView(btn("Случайное время заброса: " + if (cr) "да" else "нет", grey) {
+            prefs.edit().putBoolean("castRnd", !cr).apply()
+            openPanel()
+        })
+        if (!engine.running) col.addView(btn("Тест заброса", grey) { testCast() })
+
+        val jm = prefs.getBoolean("jm", false)
+        col.addView(btn(if (jm) "Кнопка прыжка: ваша (задать заново)" else "Кнопка прыжка: стандартная (задать)", grey) {
+            pickJump()
+        })
+        if (jm) {
+            col.addView(btn("Сбросить кнопку прыжка", grey) {
+                prefs.edit().putBoolean("jm", false).apply()
+                openPanel()
+            })
+        }
+        col.addView(
+            btn(if (editMode) "✔ Готово, кнопка на месте" else "Переместить кнопку «Выключить»", grey) {
+                editMode = !editMode
+                if (editMode) showStopBar() else if (!engine.running) hideStopBar()
+                updateStopBarText()
+                openPanel()
+            }
+        )
+        val marks = prefs.getBoolean("marks", true)
+        col.addView(btn("Показывать нажатия: " + if (marks) "да" else "нет", grey) {
+            prefs.edit().putBoolean("marks", !marks).apply()
+            openPanel()
+        })
+        col.addView(
+            label(
+                "Макрос не читерский (только смотрит на экран и нажимает), но бан всё равно возможен. Используйте на свой риск.",
+                11f, Color.parseColor("#8FA3B8")
+            )
+        )
+        col.addView(btn("Закрыть меню", grey) { closePanel() })
+        col.addView(btn("Выйти из MacroFish", Color.parseColor("#6D2B2B")) { exitAll() })
+
+        val sv = ScrollView(this).apply { addView(col) }
+        val pw = dp(270)
+        val ph = minOf(dp(440), s[1] - dp(24))
+        val p = lp(pw, ph).apply {
+            x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
+            y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
+        }
+        if (addOverlay(sv, p)) panel = sv
+    }
+
+    private fun closePanel() {
+        removeView(panel)
+        panel = null
+    }
+
+    // ---- big "stop" button ----
+    private fun showStopBar() {
+        if (stopBar != null) return
+        val s = screen()
+        val t = TextView(this).apply {
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#E6C62828"), 14)
+        }
+        val p = lp(dp(260), dp(56)).apply {
+            x = prefs.getInt("sx", (s[0] - dp(260)) / 2)
+            y = prefs.getInt("sy", (s[1] * 0.16f).toInt())
+        }
+        attachDrag(t, p, "sx", "sy", { editMode }) { if (!editMode) stopMacro() }
+        if (addOverlay(t, p)) {
+            stopBar = t
+            updateStopBarText()
+        }
+    }
+
+    private fun updateStopBarText() {
+        stopBar?.text = if (editMode) "↔ ПЕРЕТАЩИ МЕНЯ" else "■ ВЫКЛЮЧИТЬ"
+    }
+
+    private fun hideStopBar() {
+        removeView(stopBar)
+        stopBar = null
+    }
+
+    // ---- tests (only while Roblox is on screen, so nothing else gets tapped) ----
+    private fun testCast() {
+        if (engine.running) return
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch, потом жмите тест.")
+            return
+        }
+        val sc = screen()
+        val p = castPoint(sc[0], sc[1])
+        val d = castMs().toLong()
+        Thread { tap(p.first, p.second, d) }.start()
+    }
+
+    private fun testAfk() {
+        if (foregroundPkg() != ROBLOX) {
+            say("Сначала откройте Fisch, потом жмите тест.")
+            return
+        }
+        val sc = screen()
+        Thread { afkJump(sc[0], sc[1]) }.start()
+    }
+
+    // ---- manual jump button ----
+    private fun pickJump() {
+        closePanel()
+        val v = TextView(this).apply {
+            text = "Нажмите на экран там, где находится кнопка прыжка"
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#99000000"))
+        }
+        val p = lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+            x = 0
+            y = 0
+        }
+        v.setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_UP) {
+                val s = screen()
+                prefs.edit().putBoolean("jm", true)
+                    .putFloat("jx", e.rawX / s[0]).putFloat("jy", e.rawY / s[1]).apply()
+                removeView(v)
+                catcher = null
+                say("Кнопка прыжка сохранена")
+            }
+            true
+        }
+        if (addOverlay(v, p)) catcher = v
+    }
+
+    private fun removeAll() {
+        closePanel()
+        hideStopBar()
+        removeView(bubble)
+        removeView(catcher)
+        removeView(holdMark)
+        removeView(sayView)
+        sayView = null
+        bubble = null
+        catcher = null
+        holdMark = null
+        editMode = false
+    }
+
+    private fun exitAll() {
+        engine.stop()
+        removeAll()
+        stopService(Intent(this, ProjectionService::class.java))
+        say("MacroFish выключен. Чтобы вернуть меню, откройте приложение.")
+    }
+}
+=== FILE: app/src/main/java/com/macrofish/app/MainActivity.kt ===
+package com.macrofish.app
+
+import android.app.Activity
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.text.method.PasswordTransformationMethod
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.autofill.AutofillManager
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+
+class MainActivity : Activity() {
+
+    private lateinit var prefs: SharedPreferences
+    private var capturing = false
+    private var autoStarted = false
+    private val reqCapture = 41
+    private val bg = Color.parseColor("#0B1A2E")
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("mf", MODE_PRIVATE)
+        window.statusBarColor = bg
+        window.navigationBarColor = bg
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!capturing && !isFinishing) route()
+    }
+
+    private fun route() {
+        when {
+            !prefs.getBoolean("unlocked", false) -> showKey()
+            !a11yEnabled() -> showSetup()
+            !autoStarted -> {
+                autoStarted = true
+                startCapture()
+            }
+            else -> showReady()
+        }
+    }
+
+    private fun a11yEnabled(): Boolean {
+        if (MacroService.instance != null) return true
+        val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            ?: return false
+        val cn = ComponentName(this, MacroService::class.java)
+        val full = cn.flattenToString()
+        val short = cn.flattenToShortString()
+        return s.split(':').any { it.equals(full, true) || it.equals(short, true) }
+    }
+
+    // ---- screens ----
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun tv(text: String, size: Float, bold: Boolean = false, color: Int = Color.WHITE): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = size
+            setTextColor(color)
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+
+    private fun button(text: String, color: Int, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            this.text = text
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = GradientDrawable().apply {
+                setColor(color)
+                cornerRadius = dp(12).toFloat()
+            }
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) }
+        }
+
+    private fun show(vararg views: View) {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(32), dp(24), dp(32))
+        }
+        for (v in views) col.addView(v)
+        val sv = ScrollView(this).apply {
+            setBackgroundColor(bg)
+            addView(col)
+        }
+        setContentView(sv)
+    }
+
+    private fun showKey() {
+        val et = EditText(this).apply {
+            hint = "Введите ключ, чтобы получить макрос"
+            setHintTextColor(Color.GRAY)
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setAutofillHints(View.AUTOFILL_HINT_PASSWORD)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_YES
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(20) }
+        }
+        val cb = CheckBox(this).apply {
+            text = "Показать ключ"
+            setTextColor(Color.WHITE)
+            setOnCheckedChangeListener { _, on ->
+                et.transformationMethod = if (on) null else PasswordTransformationMethod.getInstance()
+                et.setSelection(et.text.length)
+            }
+        }
+        show(
+            tv("🎣 MacroFish", 30f, true),
+            tv(
+                "Здравствуйте! Это MacroFish.\n\n" +
+                    "Этот макрос разработан только для ограниченного количества людей, потому что сам Fisch " +
+                    "запрещает раздавать макросы другим людям. Поэтому разработчик не хочет, чтобы кто-то другой " +
+                    "получил этот макрос. Извините 😢",
+                16f
+            ),
+            et,
+            cb,
+            button("Войти", Color.parseColor("#2E7D32")) {
+                if (Keys.ok(et.text.toString())) {
+                    prefs.edit().putBoolean("unlocked", true).apply()
+                    try {
+                        getSystemService(AutofillManager::class.java)?.commit()
+                    } catch (_: Throwable) {
+                    }
+                    Toast.makeText(this, "Добро пожаловать! Спасибо за ввод ключа 🎉", Toast.LENGTH_LONG).show()
+                    route()
+                } else {
+                    et.error = "Неверный ключ"
+                    Toast.makeText(this, "Неверный ключ", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+
+    private fun showSetup() {
+        show(
+            tv("Осталось включить одну вещь", 24f, true),
+            tv(
+                "MacroFish полностью работает на вашем устройстве. Ему даже не нужен интернет, " +
+                    "поэтому можете не бояться.",
+                16f
+            ),
+            tv(
+                "Специальные возможности: найдите MacroFish и включите его. " +
+                    "Так макрос сможет нажимать на экран и узнавать, что открыт Roblox.",
+                16f
+            ),
+            button("Открыть специальные возможности", Color.parseColor("#2E7D32")) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            },
+            tv(
+                "Если переключатель серый и не нажимается: откройте «О приложении» → три точки сверху → " +
+                    "«Разрешить ограниченные настройки», потом снова включите MacroFish.",
+                14f, false, Color.parseColor("#B8C7D9")
+            ),
+            button("Открыть «О приложении»", Color.parseColor("#33506E")) {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+            },
+            tv(
+                "Когда включите, вернитесь сюда. Приложение попросит запись экрана: " +
+                    "выберите «Весь экран» и нажмите «Начать».",
+                14f, false, Color.parseColor("#B8C7D9")
+            )
+        )
+    }
+
+    private fun showReady() {
+        show(
+            tv("🎣 MacroFish", 30f, true),
+            tv(
+                "Нажмите «Запустить», разрешите запись экрана (выберите «Весь экран») " +
+                    "и откройте Fisch. Меню с рыбкой 🐟 появится поверх игры.",
+                16f
+            ),
+            button("Запустить MacroFish", Color.parseColor("#2E7D32")) { startCapture() }
+        )
+    }
+
+    // ---- screen capture permission ----
+    private fun startCapture() {
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        capturing = true
+        @Suppress("DEPRECATION")
+        startActivityForResult(mpm.createScreenCaptureIntent(), reqCapture)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != reqCapture) return
+        capturing = false
+        if (resultCode == RESULT_OK && data != null) {
+            val i = Intent(this, ProjectionService::class.java)
+                .putExtra(ProjectionService.EXTRA_CODE, resultCode)
+                .putExtra(ProjectionService.EXTRA_DATA, data)
+            startForegroundService(i)
+            val svc = MacroService.instance
+            if (svc != null) {
+                svc.showUi()
+            } else {
+                Toast.makeText(this, "Включите MacroFish в специальных возможностях", Toast.LENGTH_LONG).show()
+            }
+            finish()
+        } else {
+            showReady()
+        }
+    }
+}
+=== FILE: app/src/main/java/com/macrofish/app/ProjectionService.kt ===
+package com.macrofish.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import java.nio.ByteBuffer
+
+/** One captured screen frame (RGBA_8888), read straight from the image buffer. */
+class Frame(
+    private val buf: ByteBuffer,
+    private val rowStride: Int,
+    private val pixelStride: Int,
+    val w: Int,
+    val h: Int
+) {
+    fun r(x: Int, y: Int): Int = buf.get(y * rowStride + x * pixelStride).toInt() and 0xFF
+    fun g(x: Int, y: Int): Int = buf.get(y * rowStride + x * pixelStride + 1).toInt() and 0xFF
+    fun b(x: Int, y: Int): Int = buf.get(y * rowStride + x * pixelStride + 2).toInt() and 0xFF
+
+    fun toBitmap(scale: Float): Bitmap {
+        val full = Bitmap.createBitmap(rowStride / pixelStride, h, Bitmap.Config.ARGB_8888)
+        buf.rewind()
+        full.copyPixelsFromBuffer(buf)
+        val cropped = Bitmap.createBitmap(full, 0, 0, w, h)
+        val scaled = Bitmap.createScaledBitmap(cropped, (w * scale).toInt(), (h * scale).toInt(), true)
+        if (cropped !== full) full.recycle()
+        if (scaled !== cropped) cropped.recycle()
+        return scaled
+    }
+}
+
+class ProjectionService : Service() {
+
+    companion object {
+        @Volatile
+        var instance: ProjectionService? = null
+        const val EXTRA_CODE = "code"
+        const val EXTRA_DATA = "data"
+        private const val CHANNEL = "macrofish"
+    }
+
+    private var projection: MediaProjection? = null
+    private var display: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var held: Image? = null
+
+    @Volatile
+    var w = 0
+
+    @Volatile
+    var h = 0
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "MacroFish", NotificationManager.IMPORTANCE_LOW)
+        )
+        val n = Notification.Builder(this, CHANNEL)
+            .setContentTitle("MacroFish")
+            .setContentText("Работает на устройстве, без интернета")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        } else {
+            startForeground(1, n)
+        }
+
+        val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
+        @Suppress("DEPRECATION")
+        val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
+        if (data == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        try {
+            val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val p = mpm.getMediaProjection(code, data)
+            p.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    release()
+                }
+            }, Handler(Looper.getMainLooper()))
+            projection = p
+            instance = this
+        } catch (e: Throwable) {
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    /** Creates (or resizes) the virtual display so it matches the current screen size. */
+    @Suppress("DEPRECATION")
+    @Synchronized
+    fun ensureDisplay(): Boolean {
+        val p = projection ?: return false
+        val dm = DisplayMetrics()
+        (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
+        val nw = dm.widthPixels
+        val nh = dm.heightPixels
+        if (display != null && reader != null && nw == w && nh == h) return true
+        val nr = ImageReader.newInstance(nw, nh, PixelFormat.RGBA_8888, 3)
+        try {
+            val d = display
+            if (d == null) {
+                display = p.createVirtualDisplay(
+                    "macrofish", nw, nh, dm.densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, nr.surface, null, null
+                )
+            } else {
+                d.resize(nw, nh, dm.densityDpi)
+                d.surface = nr.surface
+            }
+        } catch (e: Throwable) {
+            nr.close()
+            return false
+        }
+        try { held?.close() } catch (_: Throwable) {}
+        held = null
+        try { reader?.close() } catch (_: Throwable) {}
+        reader = nr
+        w = nw
+        h = nh
+        return true
+    }
+
+    /** Runs [block] on the newest frame. Returns null if no frame has arrived yet. */
+    @Synchronized
+    fun <T> withFrame(block: (Frame) -> T): T? {
+        val rd = reader ?: return null
+        try {
+            val im = rd.acquireLatestImage()
+            if (im != null) {
+                try { held?.close() } catch (_: Throwable) {}
+                held = im
+            }
+        } catch (_: Throwable) {
+        }
+        val im = held ?: return null
+        val pl = im.planes[0]
+        return block(Frame(pl.buffer, pl.rowStride, pl.pixelStride, im.width, im.height))
+    }
+
+    @Synchronized
+    private fun release() {
+        instance = null
+        try { held?.close() } catch (_: Throwable) {}
+        held = null
+        try { display?.release() } catch (_: Throwable) {}
+        display = null
+        try { reader?.close() } catch (_: Throwable) {}
+        reader = null
+        val p = projection
+        projection = null
+        try { p?.stop() } catch (_: Throwable) {}
+    }
+
+    override fun onDestroy() {
+        release()
+        super.onDestroy()
+    }
+}
+=== FILE: app/src/main/java/com/macrofish/app/Vision.kt ===
+package com.macrofish.app
+
+import android.graphics.Bitmap
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Looks at screen pixels only. All zones are fractions of the screen size
+ * (measured from phone screenshots of Fisch in landscape).
+ */
+object Vision {
+
+    class Bars(val center: Double, val half: Double, val fishX: Double, val fishSeen: Boolean)
+    class Obs(val active: Boolean, val bars: Bars?)
+
+    private fun white(f: Frame, x: Int, y: Int): Boolean =
+        minOf(f.r(x, y), f.g(x, y), f.b(x, y)) > 200
+
+    fun observe(f: Frame): Obs {
+        if (!miniActive(f)) return Obs(false, null)
+        return Obs(true, bars(f))
+    }
+
+    /** The reel minigame shows a progress bar under the main bar: two parallel white lines. */
+    fun miniActive(f: Frame): Boolean {
+        val x0 = (0.42 * f.w).toInt()
+        val x1 = (0.58 * f.w).toInt()
+        val ys = (0.86 * f.h).toInt()
+        val ye = (0.93 * f.h).toInt()
+        val rows = BooleanArray(ye - ys)
+        for (y in ys until ye) {
+            var c = 0
+            var n = 0
+            var x = x0
+            while (x < x1) {
+                if (white(f, x, y)) c++
+                n++
+                x += 6
+            }
+            rows[y - ys] = c >= 0.8 * n
+        }
+        val gmin = (0.006 * f.h).toInt().coerceAtLeast(4)
+        val gmax = (0.022 * f.h).toInt().coerceAtLeast(gmin + 2)
+        for (i in rows.indices) {
+            if (!rows[i]) continue
+            for (g in gmin..gmax) {
+                val j = i + g
+                if (j < rows.size && rows[j] && !rows[i + g / 2]) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Finds the rod bar and the fish marker on the dark track, whatever colour they are:
+     * anything that differs from the track's own colour counts. A wide run = rod bar,
+     * a thin run = fish marker.
+     */
+    fun bars(f: Frame): Bars? {
+        val y0 = (0.835 * f.h).toInt()
+        val dy = (0.012 * f.h).toInt().coerceAtLeast(2)
+        val rows = intArrayOf(y0 - dy, y0, y0 + dy)
+        val xs = (0.325 * f.w).toInt()
+        val xe = (0.675 * f.w).toInt()
+        val step = 3
+        val n = (xe - xs) / step
+        if (n <= 10) return null
+        val m = n * 3
+        val rr = IntArray(m)
+        val gg = IntArray(m)
+        val bb = IntArray(m)
+        val lum = IntArray(m)
+        for (i in 0 until n) {
+            val x = xs + i * step
+            for (k in 0 until 3) {
+                val y = rows[k]
+                val j = i * 3 + k
+                rr[j] = f.r(x, y)
+                gg[j] = f.g(x, y)
+                bb[j] = f.b(x, y)
+                lum[j] = rr[j] + gg[j] + bb[j]
+            }
+        }
+        // base colour of the track = average of the darkest quarter of the samples
+        val order = (0 until m).sortedBy { lum[it] }
+        val q = (m / 4).coerceAtLeast(1)
+        var br = 0
+        var bg = 0
+        var bbl = 0
+        for (t in 0 until q) {
+            br += rr[order[t]]
+            bg += gg[order[t]]
+            bbl += bb[order[t]]
+        }
+        br /= q
+        bg /= q
+        bbl /= q
+        val diff = BooleanArray(n)
+        for (i in 0 until n) {
+            var c = 0
+            for (k in 0 until 3) {
+                val j = i * 3 + k
+                val d = Math.abs(rr[j] - br) + Math.abs(gg[j] - bg) + Math.abs(bb[j] - bbl)
+                if (d > 70) c++
+            }
+            diff[i] = c >= 2
+        }
+        // runs of "different" samples (small gaps allowed)
+        val gapTol = ((0.004 * f.w) / step).toInt().coerceAtLeast(1)
+        val runS = ArrayList<Int>()
+        val runE = ArrayList<Int>()
+        var s = -1
+        var last = -1
+        for (i in 0 until n) {
+            if (diff[i]) {
+                if (s < 0) s = i
+                last = i
+            } else if (s >= 0 && i - last > gapTol) {
+                runS.add(s)
+                runE.add(last)
+                s = -1
+            }
+        }
+        if (s >= 0) {
+            runS.add(s)
+            runE.add(last)
+        }
+        if (runS.isEmpty()) return null
+        var bar = -1
+        for (r in runS.indices) {
+            if (bar < 0 || runE[r] - runS[r] > runE[bar] - runS[bar]) bar = r
+        }
+        val barPx = (runE[bar] - runS[bar] + 1) * step
+        if (barPx < 0.03 * f.w || runE[bar] - runS[bar] + 1 > 0.85 * n) return null
+        val center = xs + (runS[bar] + runE[bar]) / 2.0 * step
+        val half = barPx / 2.0
+
+        // fish marker: a thin run next to the bar (nearest one to the bar)
+        var fishX = -1.0
+        var bestD = Double.MAX_VALUE
+        for (r in runS.indices) {
+            if (r == bar) continue
+            val wpx = (runE[r] - runS[r] + 1) * step
+            if (wpx > 0.025 * f.w) continue
+            val cx = xs + (runS[r] + runE[r]) / 2.0 * step
+            val d = Math.abs(cx - center)
+            if (d < bestD) {
+                bestD = d
+                fishX = cx
+            }
+        }
+        var seen = fishX >= 0.0
+        if (!seen) {
+            val bl = bluishFish(f)
+            if (bl != null) {
+                fishX = bl
+                seen = true
+            }
+        }
+        return Bars(center, half, if (seen) fishX else center, seen)
+    }
+
+    /** Fallback: a thin bluish vertical line (the fish marker), if any. */
+    private fun bluishFish(f: Frame): Double? {
+        val ya = (0.812 * f.h).toInt()
+        val yb = (0.858 * f.h).toInt()
+        val ystep = ((yb - ya) / 5).coerceAtLeast(1)
+        val cols = ArrayList<Int>()
+        var x = (0.33 * f.w).toInt()
+        val xEnd = (0.67 * f.w).toInt()
+        while (x < xEnd) {
+            var c = 0
+            var cnt = 0
+            var y = ya
+            while (y <= yb) {
+                val r = f.r(x, y)
+                val g = f.g(x, y)
+                val b = f.b(x, y)
+                if (b >= r + 15 && b >= g + 5 && b > 60) c++
+                cnt++
+                y += ystep
+            }
+            if (c >= cnt - 1) cols.add(x)
+            x += 2
+        }
+        if (cols.isEmpty() || cols.size > 0.03 * f.w / 2) return null
+        return cols[cols.size / 2].toDouble()
+    }
+
+    /** Vertical cast power bar next to the character: white fill all the way up means full power. */
+    fun powerFull(f: Frame): Boolean {
+        val xc = (0.5652 * f.w).toInt()
+        val yBot = (0.632 * f.h).toInt()
+        val yTop = (0.452 * f.h).toInt()
+        var gaps = 0
+        var y = yBot
+        while (y >= yTop) {
+            var any = false
+            for (dx in -2..2) {
+                if (white(f, xc + dx, y)) any = true
+            }
+            if (any) {
+                gaps = 0
+            } else {
+                gaps++
+                if (gaps > 3) return false
+            }
+            y--
+        }
+        return true
+    }
+}
+
+/** Offline text recognition (ML Kit bundled model, no internet). */
+object Ocr {
+    private val rec by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+
+    private fun lev(a: String, b: String): Int {
+        var prev = IntArray(b.length + 1) { it }
+        for (i in 1..a.length) {
+            val cur = IntArray(b.length + 1)
+            cur[0] = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+            }
+            prev = cur
+        }
+        return prev[b.length]
+    }
+
+    /** SHAKE, also when OCR reads it a bit wrong (SHARE, SHAKF, SHAK...). */
+    private fun hit(s: String): Boolean {
+        val t = s.uppercase().filter { it.isLetter() }
+        if (t.length < 4 || t.length > 7) return false
+        return t.contains("SHAKE") || t.contains("SHAK") || t.contains("HAKE") || lev(t, "SHAKE") <= 1
+    }
+
+    /** Returns the center (x, y) of the SHAKE button text in bitmap coordinates, or null. */
+    fun findShake(bmp: Bitmap): FloatArray? {
+        val latch = CountDownLatch(1)
+        var result: Text? = null
+        rec.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener {
+                result = it
+                latch.countDown()
+            }
+            .addOnFailureListener { latch.countDown() }
+        if (!latch.await(3, TimeUnit.SECONDS)) return null
+        val t = result ?: return null
+        var best: FloatArray? = null
+        var bestH = -1
+        for (b in t.textBlocks) {
+            for (l in b.lines) {
+                var found = false
+                for (e in l.elements) {
+                    if (hit(e.text)) {
+                        val bb = e.boundingBox ?: continue
+                        found = true
+                        if (bb.height() > bestH) {
+                            bestH = bb.height()
+                            best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
+                        }
+                    }
+                }
+                if (!found && hit(l.text)) {
+                    val bb = l.boundingBox ?: continue
+                    if (bb.height() > bestH) {
+                        bestH = bb.height()
+                        best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
+                    }
+                }
+            }
+        }
+        return best
+    }
+}
+=== FILE: app/src/main/res/values/strings.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">MacroFish нажимает на экран вместо вас и следит, открыт ли Roblox. Всё работает на устройстве, без интернета.</string>
+</resources>
+=== FILE-B64: app/src/main/res/drawable-nodpi/ic_fg.png ===
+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
+clxG2o6Cwpi6+yTtKunlDevernBi8Akze6fXx9k1k/ZpsYdaaasmxLT/X4x9dOmEpNl+ps8i7W8x
+NhUvi9tVUf2k4mlJfy/pZoUU/QUKn+dhCn1yB0p6XottyqV1HZU99kOFYLpCYz+71Mz5bklr21g2
+gGHkzZsQU3PNpvjcJ+P/qRnxgdik9BJ3f8bHNhOe4aHJ6en4/0RNiAs8NLHtO8F2vjpbV9VDE5y7
++ynZMkvx7wvic6npMTWJPuTup7j7gmy5z3H3I9396x6GCTQ2IebNXEla95fd/Sh3f5677+nub3D3
+d2Tbs7FhW9My3u+hdpW2YaW7P5rtW3pP2d2XNnxPjU2Ik3VcWp5P3Jz3f9JnFO//MNu29Jo/G+c7
+G3H349z9L73+3bRaZ7qvePh9HZstZ4WH7y7/fNzdf+nu8/LlAphFfPwAdpeHfo8lHoJBXhgf7+5/
+Gv9OgeIRDwFpsbs/GR9rGsCmuK3Xx+WkArTq7hfG51LQWeChPyf1paX7p939iGxZBW/oP3H3RfF+
+vEI27f9nJtjWY1q87/L8s88+/7c2vC59Zh9u2L9WAazq7s+Oc9sa71+ZrXuyAeztPja4urv/32bf
+p4ffzQ7dExN8timAvTbbxrTfH8k+lxTAtnkYf0hf2CxGEyJaqSg0H21y92sk/XZ8rCDpb1TPDkv+
+wcyecvc91WKsUyMfm44+X9JSSfsrTJU0X2MH7e4V7/MBzy9qeOyQ+N7U3JSaEC83sx+6+xxJo9k6
+a4OKzezxiTZXoWntMUnvj4VmGien+HfJzLYpNLWlps68D+fi9L7YLFeIQewfJX08bns1e/0r4/1E
+fYqmkGo+kZGJX7KD9F0+mG1Xykx9p0J26i0KTb93S/qppPvi5yB3HzGzUY0vfU63mdl1MShWFPoA
+C3G50tjs1BHtmAGJWYYAhvEUYiH/aYUAVlIoRA7PXlNS6Le5OL627UHGsRP+BZLeJ+mNCqn0E26T
+6gX6/Ibn9ov3aT6/VOBdEwvCMZd0iX+n8VoTpa2nZd5gZr/xkF6e9zlVvN6UtV+27hRMt0raFPc5
+DSKuxiD+jLvfpXrwTe/da4IAkF77rKRb1PqzTwHisex97arG/bpF0uMKJy553+Kh8ZZUJD3g7j9Q
+OKn5bpufbUHSrekzjCn+Hj+jZgk2zWZswSxDAMN4UgG9VtIdChPBplqY4t8lSVeb2d2S5O5tzUwR
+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
+IOFNoq1iGAAAAABJRU5ErkJggg==
+=== FILE-B64: app/src/main/res/drawable-nodpi/ic_bubble.png ===
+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
+AAAASUVORK5CYII=
