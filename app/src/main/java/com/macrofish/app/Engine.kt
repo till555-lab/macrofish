@@ -96,11 +96,16 @@ class Engine(private val svc: MacroService) {
                 jump(proj)
                 nextAfk = now() + svc.afkMs()
             }
-            if (svc.autoCast()) cast(proj)
+            if (svc.autoCast()) {
+                svc.status("заброс")
+                cast(proj)
+            }
             if (!alive()) break
+            svc.status("жду SHAKE / мини-игру")
             if (waitShake(proj)) {
                 fails = 0
                 minigame(proj)
+                svc.status("пауза после рыбы")
                 pauseMs(svc.gapMs())
             } else {
                 if (!alive()) break
@@ -178,6 +183,7 @@ class Engine(private val svc: MacroService) {
                 }
                 bmp.recycle()
             }
+            svc.status(if (px >= 0f) "SHAKE найден, жму" else "SHAKE: не вижу")
             if (px >= 0f) {
                 var ox = jit(5)
                 var oy = jit(5)
@@ -257,6 +263,11 @@ class Engine(private val svc: MacroService) {
                     )
                 }
             }
+            svc.status(
+                if (bars == null) "мини-игра: ВИЖУ, полосу НЕ нашёл"
+                else "мини-игра: полоса " + (if (bars.fishSeen) "и рыбка есть" else "есть, рыбки нет") +
+                    ", " + (if (holding) "ЗАЖАТО" else "отпущено")
+            )
             if (!svc.autoMini()) {
                 // the player plays the minigame: only wait until it ends
                 nap(80)
@@ -321,5 +332,6 @@ class Engine(private val svc: MacroService) {
         }
         svc.holdUp()
         svc.debug(null, proj.h)
+        svc.status(null)
     }
 }

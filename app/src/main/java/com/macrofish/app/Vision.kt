@@ -25,34 +25,61 @@ object Vision {
         return Obs(true, bars(f))
     }
 
-    /** The reel minigame shows a progress bar under the main bar: two parallel white lines. */
+    /**
+     * The reel minigame shows a progress bar under the main bar: a thin dark band (about 8-14 px)
+     * with a lighter line right above and right below it. (The frame is grey, not white.)
+     */
     fun miniActive(f: Frame): Boolean {
-        val x0 = (0.42 * f.w).toInt()
-        val x1 = (0.58 * f.w).toInt()
+        val xa = (0.43 * f.w).toInt()
+        val xb = (0.57 * f.w).toInt()
+        val step = 6
+        val cnt = ((xb - xa) / step).coerceAtLeast(1)
         val ys = (0.86 * f.h).toInt()
         val ye = (0.93 * f.h).toInt()
-        val rows = BooleanArray(ye - ys)
+        val dark = BooleanArray(ye - ys)
         for (y in ys until ye) {
             var c = 0
-            var n = 0
-            var x = x0
-            while (x < x1) {
-                if (white(f, x, y)) c++
-                n++
-                x += 6
+            var x = xa
+            while (x < xb) {
+                if (maxOf(f.r(x, y), f.g(x, y), f.b(x, y)) < 80) c++
+                x += step
             }
-            rows[y - ys] = c >= 0.8 * n
+            dark[y - ys] = c >= 0.7 * cnt
         }
-        val gmin = (0.006 * f.h).toInt().coerceAtLeast(4)
-        val gmax = (0.022 * f.h).toInt().coerceAtLeast(gmin + 2)
-        for (i in rows.indices) {
-            if (!rows[i]) continue
-            for (g in gmin..gmax) {
-                val j = i + g
-                if (j < rows.size && rows[j] && !rows[i + g / 2]) return true
+        val tMin = (0.006 * f.h).toInt().coerceAtLeast(4)
+        val tMax = (0.016 * f.h).toInt().coerceAtLeast(tMin + 2)
+        var i = 0
+        while (i < dark.size) {
+            if (!dark[i]) {
+                i++
+                continue
             }
+            var j = i
+            while (j + 1 < dark.size && dark[j + 1]) j++
+            val t = j - i + 1
+            if (t in tMin..tMax) {
+                var up = false
+                var down = false
+                for (k in 1..4) {
+                    if (!up && lightRow(f, xa, xb, step, cnt, ys + i - k)) up = true
+                    if (!down && lightRow(f, xa, xb, step, cnt, ys + j + k)) down = true
+                }
+                if (up && down) return true
+            }
+            i = j + 1
         }
         return false
+    }
+
+    private fun lightRow(f: Frame, xa: Int, xb: Int, step: Int, cnt: Int, y: Int): Boolean {
+        if (y < 0 || y >= f.h) return false
+        var c = 0
+        var x = xa
+        while (x < xb) {
+            if (maxOf(f.r(x, y), f.g(x, y), f.b(x, y)) > 100) c++
+            x += step
+        }
+        return c >= 0.7 * cnt
     }
 
     /**
@@ -99,36 +126,71 @@ object Vision {
         br /= q
         bg /= q
         bbl /= q
-        val diff = BooleanArray(n)
-        for (i in 0 until n) {
-            var c = 0
-            for (k in 0 until 3) {
-                val j = i * 3 + k
-                val d = Math.abs(rr[j] - br) + Math.abs(gg[j] - bg) + Math.abs(bb[j] - bbl)
-                if (d > 70) c++
-            }
-            diff[i] = c >= 2
-        }
-        // runs of "different" samples (small gaps allowed)
         val gapTol = ((0.004 * f.w) / step).toInt().coerceAtLeast(1)
         val runS = ArrayList<Int>()
         val runE = ArrayList<Int>()
-        var s = -1
-        var last = -1
-        for (i in 0 until n) {
-            if (diff[i]) {
-                if (s < 0) s = i
-                last = i
-            } else if (s >= 0 && i - last > gapTol) {
+
+        // marks samples that differ from the track colour (br, bg, bbl) and builds runs of them
+        fun scan(r0: Int, g0: Int, b0: Int): BooleanArray {
+            val diff = BooleanArray(n)
+            for (i in 0 until n) {
+                var c = 0
+                for (k in 0 until 3) {
+                    val j = i * 3 + k
+                    // brightness difference plus a double-weighted colour difference (dark maroon bars!)
+                    val d = Math.abs(rr[j] - r0) + Math.abs(gg[j] - g0) + Math.abs(bb[j] - b0) +
+                        2 * (Math.abs((rr[j] - gg[j]) - (r0 - g0)) + Math.abs((bb[j] - gg[j]) - (b0 - g0)))
+                    if (d > 100) c++
+                }
+                diff[i] = c >= 2
+            }
+            runS.clear()
+            runE.clear()
+            var s = -1
+            var last = -1
+            for (i in 0 until n) {
+                if (diff[i]) {
+                    if (s < 0) s = i
+                    last = i
+                } else if (s >= 0 && i - last > gapTol) {
+                    runS.add(s)
+                    runE.add(last)
+                    s = -1
+                }
+            }
+            if (s >= 0) {
                 runS.add(s)
                 runE.add(last)
-                s = -1
+            }
+            return diff
+        }
+
+        val first = scan(br, bg, bbl)
+        // second pass: the track itself is a bit uneven, so re-measure its colour from everything
+        // that was NOT marked (with a margin around the marked parts) and scan again
+        var sr = 0L
+        var sg = 0L
+        var sb = 0L
+        var cc = 0L
+        for (i in 0 until n) {
+            var near = false
+            for (d in -3..3) {
+                val k = i + d
+                if (k in 0 until n && first[k]) {
+                    near = true
+                    break
+                }
+            }
+            if (near) continue
+            for (k in 0 until 3) {
+                val j = i * 3 + k
+                sr += rr[j]
+                sg += gg[j]
+                sb += bb[j]
+                cc++
             }
         }
-        if (s >= 0) {
-            runS.add(s)
-            runE.add(last)
-        }
+        if (cc > 20) scan((sr / cc).toInt(), (sg / cc).toInt(), (sb / cc).toInt())
         if (runS.isEmpty()) return null
         var bar = -1
         for (r in runS.indices) {
@@ -153,42 +215,8 @@ object Vision {
                 fishX = cx
             }
         }
-        var seen = fishX >= 0.0
-        if (!seen) {
-            val bl = bluishFish(f)
-            if (bl != null) {
-                fishX = bl
-                seen = true
-            }
-        }
+        val seen = fishX >= 0.0
         return Bars(center, half, if (seen) fishX else center, seen)
-    }
-
-    /** Fallback: a thin bluish vertical line (the fish marker), if any. */
-    private fun bluishFish(f: Frame): Double? {
-        val ya = (0.812 * f.h).toInt()
-        val yb = (0.858 * f.h).toInt()
-        val ystep = ((yb - ya) / 5).coerceAtLeast(1)
-        val cols = ArrayList<Int>()
-        var x = (0.33 * f.w).toInt()
-        val xEnd = (0.67 * f.w).toInt()
-        while (x < xEnd) {
-            var c = 0
-            var cnt = 0
-            var y = ya
-            while (y <= yb) {
-                val r = f.r(x, y)
-                val g = f.g(x, y)
-                val b = f.b(x, y)
-                if (b >= r + 15 && b >= g + 5 && b > 60) c++
-                cnt++
-                y += ystep
-            }
-            if (c >= cnt - 1) cols.add(x)
-            x += 2
-        }
-        if (cols.isEmpty() || cols.size > 0.03 * f.w / 2) return null
-        return cols[cols.size / 2].toDouble()
     }
 
     /**

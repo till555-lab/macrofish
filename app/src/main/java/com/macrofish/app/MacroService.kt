@@ -41,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.5-beta"
+        const val VERSION = "0.1.6-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -59,6 +59,8 @@ class MacroService : AccessibilityService() {
     private var holdMark: View? = null
     private var editMode = false
     private var sayView: TextView? = null
+    private var statusView: TextView? = null
+    private var statusText = ""
     private var watcher: Thread? = null
     private var wasRoblox = false
     private var shadeHidden = false
@@ -401,6 +403,39 @@ class MacroService : AccessibilityService() {
                     } catch (_: Throwable) {
                     }
                 }
+            }
+        }
+    }
+
+    /** A status line under the top edge (only while "what the macro sees" is on). null = hide. */
+    fun status(s: String?) {
+        val text = s ?: ""
+        if (text == statusText) return
+        statusText = text
+        main.post {
+            if (s == null || !dbgOn()) {
+                removeView(statusView)
+                statusView = null
+                return@post
+            }
+            val v0 = statusView
+            if (v0 != null) {
+                v0.text = s
+            } else {
+                val t = TextView(this).apply {
+                    this.text = s
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = rounded(Color.parseColor("#CC102238"), 10)
+                }
+                val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, false).apply {
+                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    x = 0
+                    y = dp(84)
+                }
+                if (addOverlay(t, p)) statusView = t
             }
         }
     }
@@ -849,6 +884,9 @@ class MacroService : AccessibilityService() {
         removeView(holdMark)
         removeView(sayView)
         sayView = null
+        removeView(statusView)
+        statusView = null
+        statusText = ""
         clearDebug()
         bubble = null
         catcher = null
