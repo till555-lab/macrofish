@@ -41,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.3-beta"
+        const val VERSION = "0.1.4-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -65,13 +65,14 @@ class MacroService : AccessibilityService() {
     private var panelSv: ScrollView? = null
     private var savedScroll = 0
 
-    @Volatile
-    var holdMs = 300L
+    private var holdOn = false
+    private var holdGen = 0
+    private val dbgViews = arrayOfNulls<View>(6)
+    private val dbgParams = arrayOfNulls<WindowManager.LayoutParams>(6)
     private val rndJ = Random()
 
     // ---- touch hold (main thread only): a series of short presses ----
     private var holdWanted = false
-    private var pulsing = false
     private var hx = 0f
     private var hy = 0f
 
@@ -216,6 +217,7 @@ class MacroService : AccessibilityService() {
 
     private fun hideForShade() {
         shadeHidden = true
+        clearDebug()
         closePanel()
         removeView(bubble)
         bubble = null
@@ -288,47 +290,126 @@ class MacroService : AccessibilityService() {
         return ok
     }
 
+    /** Real hold: ONE long press that stays down until [holdUp]. */
     fun holdDown(x: Float, y: Float) {
         main.post {
             hx = clampX(x)
             hy = clampY(y)
             holdWanted = true
             if (holdMark == null) holdMark = markAdd(hx, hy)
-            if (!pulsing) pulse()
+            if (!holdOn) startLongPress()
         }
     }
 
     fun holdUp() {
-        main.post { holdWanted = false }
+        main.post { releaseNow() }
     }
 
     fun releaseHold() {
-        main.post { holdWanted = false }
+        main.post { releaseNow() }
     }
 
-    /** Presses for [holdMs], then again, until [holdWanted] turns false. */
-    private fun pulse() {
-        if (!holdWanted) {
-            pulsing = false
-            removeView(holdMark)
-            holdMark = null
-            return
-        }
-        pulsing = true
+    private fun startLongPress() {
+        holdOn = true
+        val gen = ++holdGen
         val p = Path().apply { moveTo(hx, hy) }
         val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, holdMs.coerceIn(60L, 600L)))
+            .addStroke(GestureDescription.StrokeDescription(p, 0, 8000))
             .build()
         val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
-                main.post { pulse() }
+                main.post {
+                    if (gen == holdGen) {
+                        if (holdWanted) startLongPress() else holdOn = false
+                    }
+                }
             }
 
             override fun onCancelled(gestureDescription: GestureDescription?) {
-                main.postDelayed({ pulse() }, 30)
+                main.post {
+                    if (gen == holdGen) {
+                        if (holdWanted) startLongPress() else holdOn = false
+                    }
+                }
             }
         }, null)
-        if (!sent) main.postDelayed({ pulse() }, 50)
+        if (!sent) {
+            holdOn = false
+            main.postDelayed({ if (holdWanted && !holdOn) startLongPress() }, 50)
+        }
+    }
+
+    /** Lifts the finger: a newer gesture (a 1 ms tap) cancels the long press at once. */
+    private fun releaseNow() {
+        holdWanted = false
+        removeView(holdMark)
+        holdMark = null
+        if (holdOn) {
+            holdGen++
+            holdOn = false
+            val p = Path().apply { moveTo(hx, hy) }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, 1))
+                .build()
+            dispatchGesture(g, null, null)
+        }
+    }
+
+    // ---- "what the macro sees" dots over the bar ----
+    fun autoCast(): Boolean = prefs.getBoolean("autoCast", true)
+    fun autoShake(): Boolean = prefs.getBoolean("autoShake", true)
+    fun autoMini(): Boolean = prefs.getBoolean("autoMini", true)
+    fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
+
+    /** xs: track left, track right, rod left, rod right, rod centre, fish (NaN = not seen). null = clear. */
+    fun debug(xs: FloatArray?, h: Int) {
+        main.post {
+            val colors = intArrayOf(
+                Color.YELLOW, Color.YELLOW, Color.GREEN, Color.GREEN, Color.CYAN, Color.RED
+            )
+            for (i in 0 until 6) {
+                val x = if (xs == null) Float.NaN else xs[i]
+                if (x.isNaN()) {
+                    removeView(dbgViews[i])
+                    dbgViews[i] = null
+                    continue
+                }
+                val r = dp(if (i == 5) 13 else 9)
+                val y = h * (if (i == 5) 0.72f else 0.77f)
+                val v0 = dbgViews[i]
+                if (v0 == null) {
+                    val v = View(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(colors[i])
+                            setStroke(dp(2), Color.BLACK)
+                        }
+                    }
+                    val p = lp(r * 2, r * 2, false)
+                    p.x = (x - r).toInt()
+                    p.y = (y - r).toInt()
+                    if (addOverlay(v, p)) {
+                        dbgViews[i] = v
+                        dbgParams[i] = p
+                    }
+                } else {
+                    val p = dbgParams[i] ?: continue
+                    p.x = (x - r).toInt()
+                    p.y = (y - r).toInt()
+                    try {
+                        wm.updateViewLayout(v0, p)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun clearDebug() {
+        for (i in 0 until 6) {
+            removeView(dbgViews[i])
+            dbgViews[i] = null
+        }
     }
 
     // ---- macro on/off ----
@@ -526,6 +607,24 @@ class MacroService : AccessibilityService() {
             else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
         )
         col.addView(label("Сложность: Новичок", 13f, Color.parseColor("#B8C7D9")))
+
+        col.addView(btn("Авто-заброс: " + if (autoCast()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("autoCast", !autoCast()).apply()
+            openPanel()
+        })
+        col.addView(btn("Авто-SHAKE: " + if (autoShake()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("autoShake", !autoShake()).apply()
+            openPanel()
+        })
+        col.addView(btn("Авто-мини-игра: " + if (autoMini()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("autoMini", !autoMini()).apply()
+            openPanel()
+        })
+        col.addView(btn("Показывать, что видит макрос: " + if (dbgOn()) "да" else "нет", grey) {
+            prefs.edit().putBoolean("dbg", !dbgOn()).apply()
+            if (dbgOn()) say("Жёлтые: края дорожки. Зелёные: края удочки. Голубая: центр удочки. Красная: рыба.") else clearDebug()
+            openPanel()
+        })
 
         val afk = afkOn()
         col.addView(btn("Анти-АФК: " + if (afk) "включён" else "выключен", grey) {
@@ -750,6 +849,7 @@ class MacroService : AccessibilityService() {
         removeView(holdMark)
         removeView(sayView)
         sayView = null
+        clearDebug()
         bubble = null
         catcher = null
         holdMark = null
