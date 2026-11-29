@@ -100,6 +100,11 @@ class ProjectionService : Service() {
             p.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     release()
+                    val svc = MacroService.instance
+                    if (svc != null) {
+                        svc.engine.stop()
+                        svc.say("Запись экрана оборвалась. Нажми ▶ ВКЛЮЧИТЬ, чтобы разрешить её снова.")
+                    }
                 }
             }, Handler(Looper.getMainLooper()))
             projection = p

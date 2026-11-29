@@ -41,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.2-beta"
+        const val VERSION = "0.1.3-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -61,6 +61,12 @@ class MacroService : AccessibilityService() {
     private var sayView: TextView? = null
     private var watcher: Thread? = null
     private var wasRoblox = false
+    private var shadeHidden = false
+    private var panelSv: ScrollView? = null
+    private var savedScroll = 0
+
+    @Volatile
+    var holdMs = 300L
     private val rndJ = Random()
 
     // ---- touch hold (main thread only): a series of short presses ----
@@ -117,6 +123,12 @@ class MacroService : AccessibilityService() {
         return if (castRnd()) (base + rndJ.nextInt(501) - 250).coerceIn(150L, 3250L) else base
     }
 
+    /** Pause after a catch / loss before the next cast: menu value, +-0.3 s. */
+    fun gapMs(): Long {
+        val b = prefs.getInt("gapMs", 3000).coerceIn(1000, 10000)
+        return (b + rndJ.nextInt(601) - 300).toLong().coerceAtLeast(500L)
+    }
+
     fun castPoint(w: Int, h: Int): Pair<Float, Float> = Pair(0.811f * w, 0.698f * h)
 
     /** What the anti-AFK does: one or two jump presses with random pauses. Call from a worker thread. */
@@ -167,7 +179,9 @@ class MacroService : AccessibilityService() {
 
     fun toast(s: String) = say(s)
 
-    // ---- watches which app is on screen: leaving Roblox closes the menu ----
+    // ---- watches which app is on screen ----
+    // Roblox: UI shown. Notification shade / system UI: UI removed (so it never covers the shade).
+    // Screenshot tools: ignored. Any other app (home screen...): the button stays, the menu closes.
     private fun startWatcher() {
         if (watcher != null) return
         val me = this
@@ -177,11 +191,19 @@ class MacroService : AccessibilityService() {
                     Thread.sleep(400)
                     val p = foregroundPkg()
                     if (p == null || p == packageName) continue
+                    val low = p.lowercase()
+                    if (low.contains("screenshot") || low.contains("screencap")) continue
                     if (p == ROBLOX) {
                         wasRoblox = true
-                    } else if (wasRoblox) {
-                        wasRoblox = false
-                        main.post { closePanel() }
+                        if (shadeHidden) main.post { restoreUi() }
+                    } else if (p == "com.android.systemui") {
+                        if (!shadeHidden) main.post { hideForShade() }
+                    } else {
+                        if (shadeHidden) main.post { restoreUi() }
+                        if (wasRoblox) {
+                            wasRoblox = false
+                            main.post { closePanel() }
+                        }
                     }
                 }
             } catch (_: InterruptedException) {
@@ -190,6 +212,20 @@ class MacroService : AccessibilityService() {
             it.isDaemon = true
             it.start()
         }
+    }
+
+    private fun hideForShade() {
+        shadeHidden = true
+        closePanel()
+        removeView(bubble)
+        bubble = null
+        hideStopBar()
+    }
+
+    private fun restoreUi() {
+        shadeHidden = false
+        if (bubble == null) addBubble()
+        if (engine.running) showStopBar()
     }
 
     // ---- which app is on screen ----
@@ -270,7 +306,7 @@ class MacroService : AccessibilityService() {
         main.post { holdWanted = false }
     }
 
-    /** Presses for 110 ms, then again, until [holdWanted] turns false. */
+    /** Presses for [holdMs], then again, until [holdWanted] turns false. */
     private fun pulse() {
         if (!holdWanted) {
             pulsing = false
@@ -281,7 +317,7 @@ class MacroService : AccessibilityService() {
         pulsing = true
         val p = Path().apply { moveTo(hx, hy) }
         val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, 110))
+            .addStroke(GestureDescription.StrokeDescription(p, 0, holdMs.coerceIn(60L, 600L)))
             .build()
         val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
@@ -298,7 +334,13 @@ class MacroService : AccessibilityService() {
     // ---- macro on/off ----
     fun startMacro() {
         if (ProjectionService.instance == null) {
-            toast("Нет записи экрана. Откройте MacroFish заново.")
+            say("Запись экрана отключилась. Разреши её снова: выбери «Весь экран» и «Начать».")
+            try {
+                startActivity(
+                    Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            } catch (_: Throwable) {
+            }
             return
         }
         if (foregroundPkg() != ROBLOX) {
@@ -528,7 +570,7 @@ class MacroService : AccessibilityService() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
         }
-        fun stepBtn(text: String, delta: Int): TextView = TextView(this).apply {
+        fun stepBtn(text: String, key: String, def: Int, delta: Int, lo: Int, hi: Int): TextView = TextView(this).apply {
             this.text = text
             textSize = 18f
             setTextColor(Color.WHITE)
@@ -538,12 +580,12 @@ class MacroService : AccessibilityService() {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 .apply { marginEnd = dp(4) }
             setOnClickListener {
-                prefs.edit().putInt("castMs", (castMs() + delta).coerceIn(200, 3000)).apply()
+                prefs.edit().putInt(key, (prefs.getInt(key, def) + delta).coerceIn(lo, hi)).apply()
                 openPanel()
             }
         }
-        crow.addView(stepBtn("−", -50))
-        crow.addView(stepBtn("+", 50))
+        crow.addView(stepBtn("−", "castMs", 600, -50, 200, 3000))
+        crow.addView(stepBtn("+", "castMs", 600, 50, 200, 3000))
         col.addView(crow)
         val cr = castRnd()
         col.addView(btn("Случайное время заброса: " + if (cr) "да" else "нет", grey) {
@@ -551,6 +593,19 @@ class MacroService : AccessibilityService() {
             openPanel()
         })
         if (!engine.running) col.addView(btn("Тест заброса", grey) { testCast() })
+
+        // pause after a fish
+        val gm = prefs.getInt("gapMs", 3000)
+        col.addView(label("Пауза после рыбы: " + String.format(Locale.US, "%.1f", gm / 1000.0) + " с", 13f, Color.parseColor("#B8C7D9")))
+        val grow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        grow.addView(stepBtn("−", "gapMs", 3000, -500, 1000, 10000))
+        grow.addView(stepBtn("+", "gapMs", 3000, 500, 1000, 10000))
+        col.addView(grow)
 
         val jm = prefs.getBoolean("jm", false)
         col.addView(btn(if (jm) "Кнопка прыжка: ваша (задать заново)" else "Кнопка прыжка: стандартная (задать)", grey) {
@@ -586,17 +641,24 @@ class MacroService : AccessibilityService() {
 
         val sv = ScrollView(this).apply { addView(col) }
         val pw = dp(270)
-        val ph = minOf(dp(440), s[1] - dp(24))
+        val ph = minOf(dp(460), s[1] - dp(24))
         val p = lp(pw, ph).apply {
             x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
             y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
         }
-        if (addOverlay(sv, p)) panel = sv
+        if (addOverlay(sv, p)) {
+            panel = sv
+            panelSv = sv
+            val keep = savedScroll
+            sv.post { sv.scrollTo(0, keep) }
+        }
     }
 
     private fun closePanel() {
+        panelSv?.let { savedScroll = it.scrollY }
         removeView(panel)
         panel = null
+        panelSv = null
     }
 
     // ---- big "stop" button ----

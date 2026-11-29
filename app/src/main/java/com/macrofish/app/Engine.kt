@@ -70,6 +70,15 @@ class Engine(private val svc: MacroService) {
         }
     }
 
+    private fun pauseMs(ms: Long) {
+        var left = ms
+        while (left > 0 && alive()) {
+            val s = minOf(left, 120L)
+            nap(s)
+            left -= s
+        }
+    }
+
     private fun loop() {
         val proj = ProjectionService.instance
         if (proj == null) {
@@ -92,7 +101,7 @@ class Engine(private val svc: MacroService) {
             if (waitShake(proj)) {
                 fails = 0
                 minigame(proj)
-                pause(1600, 2600)
+                pauseMs(svc.gapMs())
             } else {
                 if (!alive()) break
                 fails++
@@ -101,7 +110,7 @@ class Engine(private val svc: MacroService) {
                     return
                 }
                 reelIn(proj)
-                pause(1200, 1800)
+                pauseMs(svc.gapMs())
             }
         }
     }
@@ -138,6 +147,13 @@ class Engine(private val svc: MacroService) {
         while (alive()) {
             val obs = proj.withFrame { Vision.observe(it) }
             if (obs != null && obs.active) return true
+            // an inventory opened by a stray tap: close it with the red X
+            val inv = proj.withFrame { Vision.inventoryOpen(it) }
+            if (inv == true) {
+                svc.tap(proj.w * 0.796f + jit(6), proj.h * 0.301f + jit(6), rr(50, 90).toLong())
+                pause(500, 800)
+                continue
+            }
             // every third miss look closer (bigger picture, slower but sharper)
             val scale = if (miss % 3 == 2) 0.75f else 0.45f
             val bmp = proj.withFrame { it.toBitmap(scale) }
@@ -178,7 +194,8 @@ class Engine(private val svc: MacroService) {
     }
 
     /**
-     * Keeps the rod bar under the fish marker: hold = bar goes right, release = bar goes left.
+     * Keeps the rod bar under the fish marker. The press is a long hold whose length grows with the
+     * distance (short near the middle). The macro also learns which way "hold" moves the bar.
      * If the bar cannot be seen, it presses at random for a while until it finds it again.
      */
     private fun minigame(proj: ProjectionService) {
@@ -197,6 +214,10 @@ class Engine(private val svc: MacroService) {
         var swapAt = 0L
         var lastFish = -1.0
         var lastFishT = 0L
+        var holdRight = true      // does holding move the bar to the right?
+        var holdStartC = -1.0
+        var holdStartT = 0L
+        var wrong = 0
 
         while (alive() && now() - t0 < 90_000) {
             val obs = proj.withFrame { Vision.observe(it) }
@@ -225,8 +246,10 @@ class Engine(private val svc: MacroService) {
                     want = !want
                     swapAt = t + rr(120, 320)
                 }
+                svc.holdMs = 160L
                 wantNow = want
                 lastC = -1.0
+                holdStartC = -1.0
             } else {
                 noBarsSince = 0L
                 val c = bars.center
@@ -238,6 +261,31 @@ class Engine(private val svc: MacroService) {
                     lastFish = bars.fishX
                     lastFishT = t
                 }
+
+                // learn the direction: while holding, which way does the bar really go?
+                if (holding) {
+                    if (holdStartC < 0) {
+                        holdStartC = c
+                        holdStartT = t
+                    } else if (t - holdStartT > 280) {
+                        val moved = (c - holdStartC) * (if (holdRight) 1 else -1)
+                        val minMove = 0.012 * proj.w
+                        if (moved < -minMove) {
+                            wrong++
+                            if (wrong >= 2) {
+                                holdRight = !holdRight
+                                wrong = 0
+                            }
+                        } else if (moved > minMove) {
+                            wrong = 0
+                        }
+                        holdStartC = c
+                        holdStartT = t
+                    }
+                } else {
+                    holdStartC = -1.0
+                }
+
                 val known = bars.fishSeen || (lastFish >= 0 && t - lastFishT < 500)
                 if (!known) {
                     // fish is not visible (inside the bar / hidden): hover with short alternating presses
@@ -245,12 +293,20 @@ class Engine(private val svc: MacroService) {
                         want = !want
                         swapAt = t + rr(90, 170)
                     }
+                    svc.holdMs = 140L
                     wantNow = want
                 } else {
                     val fx = if (bars.fishSeen) bars.fishX else lastFish
                     val pred = c + vel * 0.12
                     val th = bars.half * 0.12
-                    wantNow = if (pred < fx - th) true else if (pred > fx + th) false else want
+                    // err > 0: the bar must move right
+                    val err = fx - pred
+                    val needHold = if (holdRight) err > th else err < -th
+                    val needRelease = if (holdRight) err < -th else err > th
+                    wantNow = if (needHold) true else if (needRelease) false else want
+                    // long press when far, short when close to the middle
+                    val far = Math.abs(err) / bars.half
+                    svc.holdMs = (120 + far * 240).toLong().coerceIn(120L, 420L)
                 }
 
                 // "beginner" slips: now and then the macro gets distracted and loses the fish

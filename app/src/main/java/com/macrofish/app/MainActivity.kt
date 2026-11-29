@@ -29,6 +29,7 @@ class MainActivity : Activity() {
 
     private lateinit var prefs: SharedPreferences
     private var capturing = false
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private var autoStarted = false
     private val reqCapture = 41
     private val bg = Color.parseColor("#0B1A2E")
@@ -48,7 +49,14 @@ class MainActivity : Activity() {
     private fun route() {
         when {
             !prefs.getBoolean("unlocked", false) -> showKey()
-            !a11yEnabled() -> showSetup()
+            !a11yEnabled() -> showSetup(false)
+            MacroService.instance == null -> {
+                // switched on in settings but not running (the phone stopped it): wait a moment, then ask to toggle
+                showSetup(true)
+                handler.postDelayed({
+                    if (!isFinishing && !capturing && MacroService.instance != null) route()
+                }, 1200)
+            }
             !autoStarted -> {
                 autoStarted = true
                 startCapture()
@@ -159,12 +167,16 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun showSetup() {
+    private fun showSetup(reconnect: Boolean) {
         show(
-            tv("Осталось включить одну вещь", 24f, true),
+            tv(if (reconnect) "Службу нужно перезапустить" else "Осталось включить одну вещь", 24f, true),
             tv(
-                "MacroFish полностью работает на вашем устройстве. Ему даже не нужен интернет, " +
-                    "поэтому можете не бояться.",
+                if (reconnect)
+                    "Телефон остановил MacroFish после закрытия приложения. Откройте специальные возможности, " +
+                        "ВЫКЛЮЧИТЕ MacroFish и снова ВКЛЮЧИТЕ, потом вернитесь сюда."
+                else
+                    "MacroFish полностью работает на вашем устройстве. Ему даже не нужен интернет, " +
+                        "поэтому можете не бояться.",
                 16f
             ),
             tv(

@@ -191,6 +191,33 @@ object Vision {
         return cols[cols.size / 2].toDouble()
     }
 
+    /**
+     * The inventory window has a red-bordered square with a red X at the top right
+     * (centre ~ 0.796w, 0.301h). Many strong red pixels there = the inventory is open.
+     */
+    fun inventoryOpen(f: Frame): Boolean {
+        val x0 = (0.772 * f.w).toInt()
+        val x1 = (0.820 * f.w).toInt()
+        val y0 = (0.262 * f.h).toInt()
+        val y1 = (0.342 * f.h).toInt()
+        var red = 0
+        var n = 0
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val r = f.r(x, y)
+                val g = f.g(x, y)
+                val b = f.b(x, y)
+                if (r > 55 && r > g + 50 && r > b + 40) red++
+                n++
+                x += 3
+            }
+            y += 3
+        }
+        return n > 0 && red.toDouble() / n > 0.07
+    }
+
     /** Vertical cast power bar next to the character: white fill all the way up means full power. */
     fun powerFull(f: Frame): Boolean {
         val xc = (0.5652 * f.w).toInt()
@@ -240,6 +267,15 @@ object Ocr {
         return t.contains("SHAKE") || t.contains("SHAK") || t.contains("HAKE") || lev(t, "SHAKE") <= 1
     }
 
+    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar, cast button. */
+    private fun allowed(fx: Float, fy: Float): Boolean {
+        if (fy < 0.10f) return false
+        if (fx < 0.27f && fy < 0.22f) return false
+        if (fy > 0.86f) return false
+        if (Math.abs(fx - 0.811f) < 0.05f && Math.abs(fy - 0.698f) < 0.10f) return false
+        return true
+    }
+
     /** Returns the center (x, y) of the SHAKE button text in bitmap coordinates, or null. */
     fun findShake(bmp: Bitmap): FloatArray? {
         val latch = CountDownLatch(1)
@@ -260,6 +296,7 @@ object Ocr {
                 for (e in l.elements) {
                     if (hit(e.text)) {
                         val bb = e.boundingBox ?: continue
+                        if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) continue
                         found = true
                         if (bb.height() > bestH) {
                             bestH = bb.height()
@@ -269,6 +306,7 @@ object Ocr {
                 }
                 if (!found && hit(l.text)) {
                     val bb = l.boundingBox ?: continue
+                    if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) continue
                     if (bb.height() > bestH) {
                         bestH = bb.height()
                         best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
