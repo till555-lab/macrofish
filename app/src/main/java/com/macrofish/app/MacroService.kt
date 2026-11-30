@@ -41,7 +41,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.7-beta"
+        const val VERSION = "0.1.8-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -51,6 +51,14 @@ class MacroService : AccessibilityService() {
 
     @Volatile
     private var lastPkg: String? = null
+
+    /** True only while Roblox is the app on screen (frames of anything else are thrown away). */
+    @Volatile
+    var robloxFg = false
+
+    /** After "Выйти": no button comes back until the app is opened again. */
+    @Volatile
+    private var exited = false
 
     private var bubble: View? = null
     private var panel: View? = null
@@ -196,6 +204,8 @@ class MacroService : AccessibilityService() {
                     if (p == null || p == packageName) continue
                     val low = p.lowercase()
                     if (low.contains("screenshot") || low.contains("screencap")) continue
+                    robloxFg = (p == ROBLOX)
+                    if (exited) continue
                     if (p == ROBLOX) {
                         wasRoblox = true
                         if (shadeHidden) main.post { restoreUi() }
@@ -228,6 +238,7 @@ class MacroService : AccessibilityService() {
 
     private fun restoreUi() {
         shadeHidden = false
+        if (exited) return
         if (bubble == null) addBubble()
         if (engine.running) showStopBar()
     }
@@ -361,6 +372,7 @@ class MacroService : AccessibilityService() {
     fun autoCast(): Boolean = prefs.getBoolean("autoCast", true)
     fun autoShake(): Boolean = prefs.getBoolean("autoShake", true)
     fun autoMini(): Boolean = prefs.getBoolean("autoMini", true)
+    fun pulseOn(): Boolean = prefs.getBoolean("pulse", true)
     fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
 
     /** xs: track left, track right, rod left, rod right, rod centre, fish (NaN = not seen). null = clear. */
@@ -581,6 +593,7 @@ class MacroService : AccessibilityService() {
 
     // ---- floating fish button ----
     fun showUi() {
+        exited = false
         main.post {
             if (bubble == null) addBubble()
             say("MacroFish готов. Откройте Fisch и нажмите на рыбку.")
@@ -653,6 +666,10 @@ class MacroService : AccessibilityService() {
         })
         col.addView(btn("Авто-ловля рыбы: " + if (autoMini()) "да" else "нет", grey) {
             prefs.edit().putBoolean("autoMini", !autoMini()).apply()
+            openPanel()
+        })
+        col.addView(btn("Управление: " + if (pulseOn()) "импульсы (новое)" else "как в 0.1.7", grey) {
+            prefs.edit().putBoolean("pulse", !pulseOn()).apply()
             openPanel()
         })
         col.addView(btn("Показывать, что видит макрос: " + if (dbgOn()) "да" else "нет", grey) {
@@ -895,9 +912,17 @@ class MacroService : AccessibilityService() {
     }
 
     private fun exitAll() {
+        exited = true
         engine.stop()
         removeAll()
         stopService(Intent(this, ProjectionService::class.java))
+        robloxFg = false
+        // closes the app's own screen too (and removes it from recent apps)
+        try {
+            val am = getSystemService(ACTIVITY_SERVICE) as android.app.ActivityManager
+            for (t in am.appTasks) t.finishAndRemoveTask()
+        } catch (_: Throwable) {
+        }
         say("MacroFish выключен. Чтобы вернуть меню, откройте приложение.")
     }
 }

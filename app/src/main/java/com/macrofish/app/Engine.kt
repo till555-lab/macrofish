@@ -14,6 +14,13 @@ class Engine(private val svc: MacroService) {
     private val rnd = Random()
     private var fgAt = 0L
 
+    // bar speed (px/s) while held / released, measured by itself in the first seconds and kept afterwards
+    private var vUp = 0.0
+    private var vDn = 0.0
+    private var nUp = 0
+    private var nDn = 0
+    private fun calibrated() = nUp >= 2 && nDn >= 2 && vUp > 20.0 && vDn < -20.0
+
     private fun now() = System.currentTimeMillis()
     private fun rr(a: Int, b: Int) = a + rnd.nextInt(b - a + 1)
     private fun jit(v: Int) = (rnd.nextInt(2 * v + 1) - v).toFloat()
@@ -25,6 +32,10 @@ class Engine(private val svc: MacroService) {
         if (running) return
         running = true
         fgAt = 0L
+        vUp = 0.0
+        vDn = 0.0
+        nUp = 0
+        nDn = 0
         thread = Thread({
             try {
                 loop()
@@ -96,9 +107,15 @@ class Engine(private val svc: MacroService) {
                 jump(proj)
                 nextAfk = now() + svc.afkMs()
             }
-            if (svc.autoCast()) {
+            // what is going on right now? minigame already running / SHAKE already on screen -> no cast
+            val st = detect(proj)
+            if (svc.autoCast() && st == 0) {
                 svc.status("заброс")
                 cast(proj)
+            } else if (st == 1) {
+                svc.status("вижу мини-игру")
+            } else if (st == 2) {
+                svc.status("вижу SHAKE")
             }
             if (!alive()) break
             svc.status("жду SHAKE / мини-игру")
@@ -124,6 +141,15 @@ class Engine(private val svc: MacroService) {
         }
     }
 
+    /** 0 = nothing known (rod in hand: cast), 1 = reel minigame is on, 2 = SHAKE is on screen (rod is cast). */
+    private fun detect(proj: ProjectionService): Int {
+        if (proj.withFrame { Vision.miniActive(it) } == true) return 1
+        val bmp = proj.withFrame { it.toBitmap(0.45f) } ?: return 0
+        val p = Ocr.findShake(bmp)
+        bmp.recycle()
+        return if (p != null && p[2] >= 2f) 2 else 0
+    }
+
     private fun castPoint(proj: ProjectionService): FloatArray {
         val p = svc.castPoint(proj.w, proj.h)
         return floatArrayOf(p.first + jit(8), p.second + jit(8))
@@ -145,7 +171,7 @@ class Engine(private val svc: MacroService) {
         svc.afkJump(proj.w, proj.h)
     }
 
-    /** Taps SHAKE (found by its text) until the reel minigame shows up. */
+    /** Taps SHAKE (found by its text / round button) until the reel minigame shows up. */
     private fun waitShake(proj: ProjectionService): Boolean {
         val t0 = now()
         var shakes = 0
@@ -153,6 +179,13 @@ class Engine(private val svc: MacroService) {
         var miss = 0
         var lastX = -100f
         var lastY = -100f
+        var weakX = -100f
+        var weakY = -100f
+        var invTaps = 0
+        var step = 0
+        var lastStepAt = 0L
+        // the allowed strip: the bait line (y ~ 0.72h), small steps along it
+        val bait = floatArrayOf(0.39f, 0.43f, 0.47f, 0.51f, 0.55f, 0.59f)
         while (alive()) {
             val obs = proj.withFrame { Vision.observe(it) }
             if (obs != null && obs.active) return true
@@ -162,13 +195,20 @@ class Engine(private val svc: MacroService) {
                 nap(80)
                 continue
             }
-            // an inventory opened by a stray tap: close it with the red X
+            // an inventory opened by a stray tap: close it with the red X (give up if it will not close)
             val inv = proj.withFrame { Vision.inventoryOpen(it) }
             if (inv == true) {
+                invTaps++
+                if (invTaps > 3) {
+                    svc.toast("Инвентарь открыт и не закрывается крестиком. Макрос остановлен.")
+                    running = false
+                    return false
+                }
                 svc.tap(proj.w * 0.796f + jit(6), proj.h * 0.301f + jit(6), rr(50, 90).toLong())
                 pause(500, 800)
                 continue
             }
+            invTaps = 0
             // every third miss look closer (bigger picture, slower but sharper)
             val scale = if (miss % 3 == 2) 0.75f else 0.45f
             val bmp = proj.withFrame { it.toBitmap(scale) }
@@ -180,6 +220,17 @@ class Engine(private val svc: MacroService) {
                 if (p != null) {
                     px = p[0] * k
                     py = p[1] * k
+                    if (p[2] < 2f) {
+                        // weak read (misread word / piece of it): needs a round button around it, or the same spot twice
+                        val ring = proj.withFrame { Vision.ringScore(it, px, py) } ?: 0.0
+                        val again = Math.abs(px - weakX) < 0.03f * proj.w && Math.abs(py - weakY) < 0.03f * proj.w
+                        weakX = px
+                        weakY = py
+                        if (ring < 0.45 && !again) {
+                            px = -1f
+                            py = -1f
+                        }
+                    }
                 }
                 bmp.recycle()
             }
@@ -202,8 +253,19 @@ class Engine(private val svc: MacroService) {
                 continue
             }
             miss++
-            if (shakes == 0 && now() - t0 > 14000) return false
-            if (shakes > 0 && now() - lastSeen > 4500) return false
+            if (shakes == 0 && now() - t0 > 18000) return false
+            // SHAKE was there a moment ago and is gone: the minigame may start any second, wait (do not recast)
+            if (shakes > 0 && now() - lastSeen > 6500) return false
+            // not found: walk along the allowed bait line in small steps, checking after each one
+            val quiet = shakes == 0 || now() - lastSeen > 3500
+            if (miss >= 10 && quiet && now() - lastStepAt > 700) {
+                svc.status("SHAKE не нашёл: шаг по строке наживки")
+                svc.tap(proj.w * bait[step % bait.size] + jit(4), proj.h * 0.723f + jit(4), rr(45, 95).toLong())
+                step++
+                lastStepAt = now()
+                pause(250, 350)
+                continue
+            }
             nap(80)
         }
         return false
@@ -211,7 +273,9 @@ class Engine(private val svc: MacroService) {
 
     /**
      * Keeps the rod bar under the fish marker with a REAL hold (one long press): hold = the bar goes
-     * right, release = it goes left. If the bar cannot be seen, it presses at random for a while.
+     * right, release = it goes left. Near the fish it works with short pulses (like a person tapping),
+     * far from it with a long hold / release. Speeds are measured by itself. If the bar cannot be seen,
+     * it presses at random for a while.
      */
     private fun minigame(proj: ProjectionService) {
         val t0 = now()
@@ -229,13 +293,21 @@ class Engine(private val svc: MacroService) {
         var swapAt = 0L
         var lastFish = -1.0
         var lastFishT = 0L
+        var pend = -1.0
+        var pendT = 0L
         var velS = 0.0
         var lastDbg = 0L
+        var segHold = false
+        var segT = 0L
+        var segRefT = 0L
+        var segRefC = 0.0
+        val usePulse = svc.pulseOn()
         val trackL = proj.w * 0.319f
         val trackR = proj.w * 0.680f
 
         while (alive() && now() - t0 < 90_000) {
-            val obs = proj.withFrame { Vision.observe(it) }
+            val hint = if (lastFish >= 0 && now() - lastFishT < 1500) lastFish else -1.0
+            val obs = proj.withFrame { Vision.observe(it, hint) }
             val t = now()
             if (obs == null) {
                 nap(40)
@@ -264,17 +336,15 @@ class Engine(private val svc: MacroService) {
                     )
                 }
             }
-            svc.status(
-                if (bars == null) "мини-игра: ВИЖУ, полосу НЕ нашёл"
-                else "мини-игра: полоса " + (if (bars.fishSeen) "и рыбка есть" else "есть, рыбки нет") +
-                    ", " + (if (holding) "ЗАЖАТО" else "отпущено")
-            )
             if (!svc.autoMini()) {
                 // the player plays the minigame: only wait until it ends
+                svc.status(if (bars == null) "мини-игра: ВИЖУ, полосу НЕ нашёл" else "мини-игра: смотрю")
                 nap(80)
                 continue
             }
             var wantNow: Boolean
+            var pulseF = -1.0
+            var how = "полоса"
             if (bars == null) {
                 // lost the bar (boss covers it?): after a short wait press at random to catch on again
                 if (noBarsSince == 0L) noBarsSince = t
@@ -288,6 +358,7 @@ class Engine(private val svc: MacroService) {
                 }
                 wantNow = want
                 lastC = -1.0
+                how = "полосу не нашёл"
             } else {
                 noBarsSince = 0L
                 val c = bars.center
@@ -297,11 +368,56 @@ class Engine(private val svc: MacroService) {
                 val vel = velS
                 lastC = c
                 lastT = t
-                if (bars.fishSeen) {
-                    lastFish = bars.fishX
-                    lastFishT = t
+
+                // measure the bar speed while held / released (auto-calibration)
+                if (holding != segHold) {
+                    segHold = holding
+                    segT = t
+                    segRefT = 0L
                 }
-                val known = bars.fishSeen || (lastFish >= 0 && t - lastFishT < 1500)
+                if (segRefT == 0L) {
+                    if (t - segT >= 90) {
+                        segRefT = t
+                        segRefC = c
+                    }
+                } else if (t - segRefT >= 170) {
+                    val m = 0.015 * proj.w
+                    val ok = c - bars.half > trackL + m && c + bars.half < trackR - m &&
+                        segRefC - bars.half > trackL + m && segRefC + bars.half < trackR - m
+                    if (ok) {
+                        val v = (c - segRefC) / ((t - segRefT) / 1000.0)
+                        if (segHold && v > 0) {
+                            vUp = if (nUp == 0) v else 0.7 * vUp + 0.3 * v
+                            nUp++
+                        } else if (!segHold && v < 0) {
+                            vDn = if (nDn == 0) v else 0.7 * vDn + 0.3 * v
+                            nDn++
+                        }
+                    }
+                    segRefT = t
+                    segRefC = c
+                }
+
+                // fish marker: a sudden jump of a marker that does not stick out of the track is probably
+                // water texture: believe it only when it stays at the new place
+                if (bars.fishSeen) {
+                    val jump = lastFish >= 0 && t - lastFishT < 400 && Math.abs(bars.fishX - lastFish) > 0.08 * proj.w
+                    if (jump && !bars.sure) {
+                        if (pend >= 0 && Math.abs(bars.fishX - pend) < 0.02 * proj.w && t - pendT < 700) {
+                            lastFish = bars.fishX
+                            lastFishT = t
+                            pend = -1.0
+                        } else {
+                            pend = bars.fishX
+                            pendT = t
+                        }
+                    } else {
+                        lastFish = bars.fishX
+                        lastFishT = t
+                        pend = -1.0
+                    }
+                }
+                val known = lastFish >= 0 && t - lastFishT < 1500
                 if (!known) {
                     // fish is not visible (inside the bar / hidden): hover with alternating holds
                     if (t >= swapAt) {
@@ -309,21 +425,53 @@ class Engine(private val svc: MacroService) {
                         swapAt = t + rr(120, 260)
                     }
                     wantNow = want
+                    how = "рыбки нет"
                 } else {
-                    val fx = if (bars.fishSeen) bars.fishX else lastFish
-                    val pred = c + vel * 0.12
+                    val lead = if (usePulse) 0.15 else 0.12
+                    val pred = c + vel * lead
+                    var err = lastFish - pred
+                    // "beginner" slips: now and then the macro gets distracted and loses the fish
+                    if (t >= slipAt) {
+                        if (slipUntil == 0L) slipUntil = t + rr(2500, 4000)
+                        if (t < slipUntil) err = -err else slipAt = Long.MAX_VALUE
+                    }
                     val th = bars.half * 0.15
-                    wantNow = if (pred < fx - th) true else if (pred > fx + th) false else want
-                }
-
-                // "beginner" slips: now and then the macro gets distracted and loses the fish
-                if (t >= slipAt) {
-                    if (slipUntil == 0L) slipUntil = t + rr(2500, 4000)
-                    if (t < slipUntil) wantNow = !wantNow else slipAt = Long.MAX_VALUE
+                    val big = Math.max(bars.half * 1.5, 0.03 * proj.w)
+                    if (usePulse && calibrated() && Math.abs(err) < big) {
+                        // near the fish: pulses. f = share of the time held; f0 = share that keeps the bar still
+                        val f0 = (-vDn / (vUp - vDn)).coerceIn(0.25, 0.75)
+                        val k = Math.min(1.0, Math.abs(err) / big)
+                        pulseF = if (err >= 0) f0 + (1 - f0) * k else f0 * (1 - k)
+                        wantNow = pulseF >= 0.5
+                        how = "импульсы"
+                    } else {
+                        wantNow = if (err > th) true else if (err < -th) false else want
+                        how = if (usePulse && !calibrated()) "калибровка" else "далеко"
+                    }
                 }
             }
             want = wantNow
+            svc.status("мини-игра: " + how + (if (bars != null && bars.fishSeen) ", рыбка есть" else "") +
+                ", " + (if (holding) "ЗАЖАТО" else "отпущено"))
 
+            if (pulseF >= 0.0) {
+                val period = 90L
+                val hm = (pulseF * period).toLong()
+                val rm = period - hm
+                if (hm >= 15 && rm >= 15) {
+                    if (!holding) {
+                        svc.holdDown(hx, hy)
+                        holding = true
+                    }
+                    nap(hm)
+                    svc.holdUp()
+                    holding = false
+                    nap(rm)
+                    continue
+                }
+                wantNow = hm >= period - 15
+                want = wantNow
+            }
             if (wantNow && !holding) {
                 svc.holdDown(hx, hy)
                 holding = true

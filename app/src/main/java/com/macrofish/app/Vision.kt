@@ -14,15 +14,65 @@ import java.util.concurrent.TimeUnit
  */
 object Vision {
 
-    class Bars(val center: Double, val half: Double, val fishX: Double, val fishSeen: Boolean)
+    /** [sure] = the fish marker sticks out above/below the track (so it is not water texture). */
+    class Bars(val center: Double, val half: Double, val fishX: Double, val fishSeen: Boolean, val sure: Boolean = false)
     class Obs(val active: Boolean, val bars: Bars?)
 
     private fun white(f: Frame, x: Int, y: Int): Boolean =
         minOf(f.r(x, y), f.g(x, y), f.b(x, y)) > 200
 
-    fun observe(f: Frame): Obs {
+    fun observe(f: Frame, hint: Double = -1.0): Obs {
         if (!miniActive(f)) return Obs(false, null)
-        return Obs(true, bars(f))
+        return Obs(true, bars(f, hint))
+    }
+
+    private fun pdiff(f: Frame, x1: Int, y1: Int, x2: Int, y2: Int): Int =
+        Math.abs(f.r(x1, y1) - f.r(x2, y2)) + Math.abs(f.g(x1, y1) - f.g(x2, y2)) + Math.abs(f.b(x1, y1) - f.b(x2, y2))
+
+    /**
+     * The fish marker is a thin line that sticks out above and below the track (plus a small fish icon on top).
+     * Water texture inside the track does not. True if at least one of those rows differs from its surroundings.
+     */
+    private fun sticksOut(f: Frame, cx: Double): Boolean {
+        val bgOff = (0.03 * f.w).toInt()
+        val x = cx.toInt()
+        if (x - bgOff < 0 || x + bgOff >= f.w) return false
+        for (fy in doubleArrayOf(0.806, 0.862, 0.78)) {
+            val y = (fy * f.h).toInt()
+            var best = 0
+            var dx = -(0.006 * f.w).toInt()
+            val end = (0.006 * f.w).toInt()
+            val st = (0.002 * f.w).toInt().coerceAtLeast(1)
+            while (dx <= end) {
+                val d = minOf(pdiff(f, x + dx, y, x - bgOff, y), pdiff(f, x + dx, y, x + bgOff, y))
+                if (d > best) best = d
+                dx += st
+            }
+            if (best > 110) return true
+        }
+        return false
+    }
+
+    /**
+     * Is there a round button around (cx, cy)? Looks at a ring of radius ~0.084h (the SHAKE button is about 200 px
+     * wide on a 1189 px tall screen): at most points of the ring the inside and the outside look different.
+     */
+    fun ringScore(f: Frame, cx: Float, cy: Float): Double {
+        val rad = 0.084 * f.h
+        val d = 0.012 * f.h
+        var good = 0
+        var n = 0
+        for (i in 0 until 32) {
+            val a = i * Math.PI * 2 / 32
+            val xi = (cx + Math.cos(a) * (rad - d)).toInt()
+            val yi = (cy + Math.sin(a) * (rad - d)).toInt()
+            val xo = (cx + Math.cos(a) * (rad + d)).toInt()
+            val yo = (cy + Math.sin(a) * (rad + d)).toInt()
+            if (xi < 0 || xo < 0 || yi < 0 || yo < 0 || xi >= f.w || xo >= f.w || yi >= f.h || yo >= f.h) continue
+            n++
+            if (pdiff(f, xi, yi, xo, yo) > 70) good++
+        }
+        return if (n < 16) 0.0 else good.toDouble() / n
     }
 
     /**
@@ -111,7 +161,7 @@ object Vision {
      * anything that differs from the track's own colour counts. A wide run = rod bar,
      * a thin run = fish marker.
      */
-    fun bars(f: Frame): Bars? {
+    fun bars(f: Frame, hint: Double = -1.0): Bars? {
         val y0 = (0.835 * f.h).toInt()
         val dy = (0.012 * f.h).toInt().coerceAtLeast(2)
         val rows = intArrayOf(y0 - dy, y0, y0 + dy)
@@ -225,22 +275,38 @@ object Vision {
         val center = xs + (runS[bar] + runE[bar]) / 2.0 * step
         val half = barPx / 2.0
 
-        // fish marker: a thin run next to the bar (nearest one to the bar)
-        var fishX = -1.0
-        var bestD = Double.MAX_VALUE
+        // fish marker candidates: thin runs. One that sticks out above/below the track is the fish;
+        // several thin runs and none sticking out = water texture (unsure, use the last known place).
+        val cxs = ArrayList<Double>()
+        val stk = ArrayList<Boolean>()
         for (r in runS.indices) {
             if (r == bar) continue
             val wpx = (runE[r] - runS[r] + 1) * step
             if (wpx > 0.025 * f.w) continue
             val cx = xs + (runS[r] + runE[r]) / 2.0 * step
-            val d = Math.abs(cx - center)
-            if (d < bestD) {
-                bestD = d
-                fishX = cx
+            cxs.add(cx)
+            stk.add(sticksOut(f, cx))
+        }
+        val ref = if (hint >= 0.0) hint else center
+        var pick = -1
+        var sure = false
+        for (i in cxs.indices) {
+            if (stk[i] && (pick < 0 || Math.abs(cxs[i] - ref) < Math.abs(cxs[pick] - ref))) {
+                pick = i
+                sure = true
             }
         }
-        val seen = fishX >= 0.0
-        return Bars(center, half, if (seen) fishX else center, seen)
+        if (pick < 0) {
+            if (cxs.size == 1) {
+                pick = 0
+            } else if (cxs.size > 1 && hint >= 0.0) {
+                for (i in cxs.indices) {
+                    if (Math.abs(cxs[i] - hint) < 0.06 * f.w && (pick < 0 || Math.abs(cxs[i] - hint) < Math.abs(cxs[pick] - hint))) pick = i
+                }
+            }
+        }
+        if (pick < 0) return Bars(center, half, center, false, false)
+        return Bars(center, half, cxs[pick], true, sure)
     }
 
     /**
@@ -312,22 +378,33 @@ object Ocr {
         return prev[b.length]
     }
 
-    /** SHAKE, also when OCR reads it a bit wrong (SHARE, SHAKF, SHAK...). */
-    private fun hit(s: String): Boolean {
+    /**
+     * 2 = surely SHAKE, 1 = probably SHAKE (misread / a piece of the word: needs a second look), 0 = not SHAKE.
+     * SHARK and other look-alike words are always thrown out.
+     */
+    private fun grade(s: String): Int {
         val t = s.uppercase().filter { it.isLetter() }
-        if (t.length < 4 || t.length > 7) return false
-        return t.contains("SHAKE") || t.contains("SHAK") || t.contains("HAKE") || lev(t, "SHAKE") <= 1
+        if (t.length < 3 || t.length > 7) return 0
+        if (t.contains("SHARK") || t == "SNAKE" || t == "STAKE" || t == "SHAPE" || t == "SHADE" ||
+            t == "SHAME" || t == "SHAVE" || t == "SHALE" || t == "SHAKER" || t == "SHAKY"
+        ) return 0
+        if (t == "SHAKE" || (t.length <= 6 && (t.contains("SHAKE") || t.contains("HAKE")))) return 2
+        if (t == "SHARE") return 1
+        if (t.length == 5 && (t.substring(0, 4) == "SHAK" || t.substring(1) == "HAKE")) return 1
+        if (t == "SHAK" || t == "HAK") return 1
+        return 0
     }
 
-    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar. */
+    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar, "Touch To Open" / inventory area. */
     private fun allowed(fx: Float, fy: Float): Boolean {
         if (fy < 0.10f) return false
         if (fx < 0.27f && fy < 0.22f) return false
-        if (fy > 0.86f) return false
+        if (fy > 0.848f) return false
+        if (fx > 0.40f && fx < 0.60f && fy > 0.765f) return false
         return true
     }
 
-    /** Returns the center (x, y) of the SHAKE button text in bitmap coordinates, or null. */
+    /** Returns (x, y, grade) of the SHAKE button text in bitmap coordinates (grade 2 sure, 1 weak), or null. */
     fun findShake(bmp: Bitmap): FloatArray? {
         val latch = CountDownLatch(1)
         var result: Text? = null
@@ -340,29 +417,26 @@ object Ocr {
         if (!latch.await(3, TimeUnit.SECONDS)) return null
         val t = result ?: return null
         var best: FloatArray? = null
+        var bestG = 0
         var bestH = -1
+        fun consider(g: Int, bb: android.graphics.Rect?) {
+            if (g == 0 || bb == null) return
+            if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) return
+            if (g > bestG || (g == bestG && bb.height() > bestH)) {
+                bestG = g
+                bestH = bb.height()
+                best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY(), g.toFloat())
+            }
+        }
         for (b in t.textBlocks) {
             for (l in b.lines) {
                 var found = false
                 for (e in l.elements) {
-                    if (hit(e.text)) {
-                        val bb = e.boundingBox ?: continue
-                        if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) continue
-                        found = true
-                        if (bb.height() > bestH) {
-                            bestH = bb.height()
-                            best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
-                        }
-                    }
+                    val g = grade(e.text)
+                    if (g > 0) found = true
+                    consider(g, e.boundingBox)
                 }
-                if (!found && hit(l.text)) {
-                    val bb = l.boundingBox ?: continue
-                    if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) continue
-                    if (bb.height() > bestH) {
-                        bestH = bb.height()
-                        best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
-                    }
-                }
+                if (!found) consider(grade(l.text), l.boundingBox)
             }
         }
         return best

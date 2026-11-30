@@ -163,6 +163,9 @@ class ProjectionService : Service() {
         } catch (_: Throwable) {
         }
         val im = held ?: return null
+        // privacy: only Roblox frames are ever looked at; anything else counts as black
+        val svc = MacroService.instance
+        if (svc != null && !svc.robloxFg) return null
         val pl = im.planes[0]
         return block(Frame(pl.buffer, pl.rowStride, pl.pixelStride, im.width, im.height))
     }
