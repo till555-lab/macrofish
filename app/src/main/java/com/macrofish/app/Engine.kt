@@ -91,16 +91,23 @@ class Engine(private val svc: MacroService) {
     }
 
     private fun loop() {
-        val proj = ProjectionService.instance
-        if (proj == null) {
-            svc.toast("Нет записи экрана. Откройте MacroFish заново.")
-            return
+        val proj: FrameSource = if (svc.noRecord()) {
+            ShotSource(svc)
+        } else {
+            ProjectionService.instance ?: run {
+                svc.toast("Нет записи экрана. Откройте MacroFish заново.")
+                return
+            }
         }
         var fails = 0
         var nextAfk = now() + svc.afkMs()
         while (alive()) {
             if (!proj.ensureDisplay()) {
-                svc.toast("Не удалось начать запись экрана.")
+                svc.toast(if (svc.noRecord()) "Для режима без записи нужен Android 11 или новее." else "Не удалось начать запись экрана.")
+                return
+            }
+            if (svc.harpoonOn()) {
+                harpoon(proj)
                 return
             }
             if (svc.afkOn() && now() >= nextAfk) {
@@ -141,8 +148,32 @@ class Engine(private val svc: MacroService) {
         }
     }
 
+    /** Harpoon mode: touches nothing until the round PULL! button shows up, then taps it again and again. */
+    private fun harpoon(proj: FrameSource) {
+        while (alive()) {
+            proj.next()
+            val bmp = proj.withFrame { it.toBitmap(0.45f) }
+            var hit: FloatArray? = null
+            if (bmp != null) {
+                val k = proj.w.toFloat() / bmp.width
+                val p = Ocr.findPull(bmp)
+                if (p != null) hit = floatArrayOf(p[0] * k, p[1] * k)
+                bmp.recycle()
+            }
+            if (hit != null) {
+                svc.status("гарпун: PULL! жму")
+                svc.tap(hit[0] + jit(6), hit[1] + jit(6), rr(45, 90).toLong())
+                pause(60, 130)
+            } else {
+                svc.status("гарпун: жду PULL!")
+                nap(120)
+            }
+        }
+    }
+
     /** 0 = nothing known (rod in hand: cast), 1 = reel minigame is on, 2 = SHAKE is on screen (rod is cast). */
-    private fun detect(proj: ProjectionService): Int {
+    private fun detect(proj: FrameSource): Int {
+        proj.next()
         if (proj.withFrame { Vision.miniActive(it) } == true) return 1
         val bmp = proj.withFrame { it.toBitmap(0.45f) } ?: return 0
         val p = Ocr.findShake(bmp)
@@ -150,29 +181,29 @@ class Engine(private val svc: MacroService) {
         return if (p != null && p[2] >= 2f) 2 else 0
     }
 
-    private fun castPoint(proj: ProjectionService): FloatArray {
+    private fun castPoint(proj: FrameSource): FloatArray {
         val p = svc.castPoint(proj.w, proj.h)
         return floatArrayOf(p.first + jit(8), p.second + jit(8))
     }
 
     /** One long press on the cast button. Length comes from the menu (random around it if enabled). */
-    private fun cast(proj: ProjectionService) {
+    private fun cast(proj: FrameSource) {
         val p = castPoint(proj)
         svc.tap(p[0], p[1], svc.castDuration())
         pause(700, 1000)
     }
 
-    private fun reelIn(proj: ProjectionService) {
+    private fun reelIn(proj: FrameSource) {
         val p = castPoint(proj)
         svc.tap(p[0], p[1], rr(50, 90).toLong())
     }
 
-    private fun jump(proj: ProjectionService) {
+    private fun jump(proj: FrameSource) {
         svc.afkJump(proj.w, proj.h)
     }
 
     /** Taps SHAKE (found by its text / round button) until the reel minigame shows up. */
-    private fun waitShake(proj: ProjectionService): Boolean {
+    private fun waitShake(proj: FrameSource): Boolean {
         val t0 = now()
         var shakes = 0
         var lastSeen = now()
@@ -187,6 +218,7 @@ class Engine(private val svc: MacroService) {
         // the allowed strip: the bait line (y ~ 0.72h), small steps along it
         val bait = floatArrayOf(0.39f, 0.43f, 0.47f, 0.51f, 0.55f, 0.59f)
         while (alive()) {
+            proj.next()
             val obs = proj.withFrame { Vision.observe(it) }
             if (obs != null && obs.active) return true
             if (!svc.autoShake()) {
@@ -277,7 +309,7 @@ class Engine(private val svc: MacroService) {
      * far from it with a long hold / release. Speeds are measured by itself. If the bar cannot be seen,
      * it presses at random for a while.
      */
-    private fun minigame(proj: ProjectionService) {
+    private fun minigame(proj: FrameSource) {
         val t0 = now()
         val slipAtInit = if (rnd.nextDouble() < svc.pFail()) t0 + rr(2500, 6500) else Long.MAX_VALUE
         var slipAt = slipAtInit
@@ -306,6 +338,7 @@ class Engine(private val svc: MacroService) {
         val trackR = proj.w * 0.680f
 
         while (alive() && now() - t0 < 90_000) {
+            proj.next()
             val hint = if (lastFish >= 0 && now() - lastFishT < 1500) lastFish else -1.0
             val obs = proj.withFrame { Vision.observe(it, hint) }
             val t = now()
@@ -455,10 +488,11 @@ class Engine(private val svc: MacroService) {
                 ", " + (if (holding) "ЗАЖАТО" else "отпущено"))
 
             if (pulseF >= 0.0) {
-                val period = 90L
+                // shortest pulse = 100 ms (shorter ones do nothing in the game)
+                val period = 300L
                 val hm = (pulseF * period).toLong()
                 val rm = period - hm
-                if (hm >= 15 && rm >= 15) {
+                if (hm >= 100 && rm >= 100) {
                     if (!holding) {
                         svc.holdDown(hx, hy)
                         holding = true
@@ -469,7 +503,7 @@ class Engine(private val svc: MacroService) {
                     nap(rm)
                     continue
                 }
-                wantNow = hm >= period - 15
+                wantNow = hm > period / 2
                 want = wantNow
             }
             if (wantNow && !holding) {

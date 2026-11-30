@@ -47,7 +47,7 @@ class Frame(
     }
 }
 
-class ProjectionService : Service() {
+class ProjectionService : Service(), FrameSource {
 
     companion object {
         @Volatile
@@ -63,10 +63,10 @@ class ProjectionService : Service() {
     private var held: Image? = null
 
     @Volatile
-    var w = 0
+    override var w = 0
 
     @Volatile
-    var h = 0
+    override var h = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -118,7 +118,7 @@ class ProjectionService : Service() {
     /** Creates (or resizes) the virtual display so it matches the current screen size. */
     @Suppress("DEPRECATION")
     @Synchronized
-    fun ensureDisplay(): Boolean {
+    override fun ensureDisplay(): Boolean {
         val p = projection ?: return false
         val dm = DisplayMetrics()
         (getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.getRealMetrics(dm)
@@ -152,7 +152,7 @@ class ProjectionService : Service() {
 
     /** Runs [block] on the newest frame. Returns null if no frame has arrived yet. */
     @Synchronized
-    fun <T> withFrame(block: (Frame) -> T): T? {
+    override fun <T> withFrame(block: (Frame) -> T): T? {
         val rd = reader ?: return null
         try {
             val im = rd.acquireLatestImage()

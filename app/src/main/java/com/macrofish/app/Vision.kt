@@ -441,4 +441,45 @@ object Ocr {
         }
         return best
     }
+
+    /** The harpoon's round PULL! button (about the middle of the screen). Returns its centre in bitmap coordinates. */
+    fun findPull(bmp: Bitmap): FloatArray? {
+        val latch = CountDownLatch(1)
+        var result: Text? = null
+        rec.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener {
+                result = it
+                latch.countDown()
+            }
+            .addOnFailureListener { latch.countDown() }
+        if (!latch.await(3, TimeUnit.SECONDS)) return null
+        val t = result ?: return null
+        var best: FloatArray? = null
+        var bestH = -1
+        fun ok(s: String): Boolean {
+            val l = s.uppercase().filter { it.isLetter() }
+            return l == "PULL" || l == "PUL" || l == "PULI"
+        }
+        fun consider(s: String, bb: android.graphics.Rect?) {
+            if (bb == null || !ok(s)) return
+            val fx = bb.exactCenterX() / bmp.width
+            val fy = bb.exactCenterY() / bmp.height
+            if (fx < 0.30f || fx > 0.70f || fy < 0.45f || fy > 0.72f) return
+            if (bb.height() > bestH) {
+                bestH = bb.height()
+                best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())
+            }
+        }
+        for (b in t.textBlocks) {
+            for (l in b.lines) {
+                var found = false
+                for (e in l.elements) {
+                    if (ok(e.text)) found = true
+                    consider(e.text, e.boundingBox)
+                }
+                if (!found) consider(l.text, l.boundingBox)
+            }
+        }
+        return best
+    }
 }

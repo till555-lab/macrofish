@@ -1,3 +1,3 @@
 # macrofish
 
-MacroFish: private on-device helper for Roblox Fisch (Android). Version 0.1.8-beta.
+MacroFish: private on-device helper for Roblox Fisch (Android). Version 0.1.9-beta.

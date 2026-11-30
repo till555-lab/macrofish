@@ -192,6 +192,24 @@ class MainActivity : Activity() {
                     "«Разрешить ограниченные настройки», потом снова включите MacroFish.",
                 14f, false, Color.parseColor("#B8C7D9")
             ),
+            button("Автозапуск (Xiaomi)", Color.parseColor("#33506E")) {
+                try {
+                    startActivity(
+                        Intent().setComponent(
+                            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+                        )
+                    )
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            },
+            button("Батарея: без ограничений", Color.parseColor("#33506E")) {
+                try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            },
             button("Открыть «О приложении»", Color.parseColor("#33506E")) {
                 startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
@@ -219,6 +237,12 @@ class MainActivity : Activity() {
 
     // ---- screen capture permission ----
     private fun startCapture() {
+        if (prefs.getBoolean("noRec", false)) {
+            // "no screen recording" mode: nothing to ask for
+            MacroService.instance?.showUi()
+            finish()
+            return
+        }
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         capturing = true
         @Suppress("DEPRECATION")
