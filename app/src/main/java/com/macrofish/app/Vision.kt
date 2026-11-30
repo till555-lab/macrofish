@@ -416,6 +416,27 @@ object Ocr {
     }
 
     /** Returns (x, y, grade) of the SHAKE button text in bitmap coordinates (grade 2 sure, 1 weak), or null. */
+    /** Is there the "You just caught a ... at X kg!" message on the picture? */
+    fun hasCaught(bmp: Bitmap): Boolean {
+        val latch = CountDownLatch(1)
+        var result: Text? = null
+        rec.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener {
+                result = it
+                latch.countDown()
+            }
+            .addOnFailureListener { latch.countDown() }
+        if (!latch.await(3, TimeUnit.SECONDS)) return false
+        val t = result ?: return false
+        for (b in t.textBlocks) for (l in b.lines) {
+            val txt = l.text.lowercase().replace(Regex("[^a-z ]"), " ")
+            for (w in txt.split(' ')) {
+                if (w.length in 5..8 && lev(w, "caught") <= 1) return true
+            }
+        }
+        return false
+    }
+
     fun findShake(bmp: Bitmap): FloatArray? {
         val latch = CountDownLatch(1)
         var result: Text? = null

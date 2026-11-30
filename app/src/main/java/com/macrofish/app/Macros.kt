@@ -14,7 +14,11 @@ object Macros {
         val learnSec: Long,
         val neurons: Long,
         val learning: Boolean,
-        val bytes: Long
+        val bytes: Long,
+        val caught: Long = 0L,
+        val lost: Long = 0L,
+        val purpose: Long = 0L,
+        val workMs: Long = 0L
     )
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "macros").also { it.mkdirs() }
@@ -32,9 +36,13 @@ object Macros {
     private fun parse(id: String, f: File): Info? {
         return try {
             val j = JSONObject(f.readText(Charsets.UTF_8))
+            val c = j.optJSONObject("counters")
+            val wm = j.optLong("workMs", j.optLong("learnSec", 0L) * 1000L)
             Info(
-                id, j.optString("name", id), j.optLong("learnSec", 0L), j.optLong("neurons", 0L),
-                j.optBoolean("learning", true), f.length()
+                id, j.optString("name", id), wm / 1000L, j.optLong("neurons", 0L),
+                j.optBoolean("learning", true), f.length(),
+                c?.optLong("caught", 0L) ?: 0L, c?.optLong("lost", 0L) ?: 0L,
+                c?.optLong("lostOnPurpose", 0L) ?: 0L, wm
             )
         } catch (_: Throwable) {
             null
@@ -103,6 +111,22 @@ object Macros {
 
     fun delete(ctx: Context, id: String) {
         file(ctx, id).delete()
+    }
+
+    /** Adds fish counts and working time (ms) to a macro file. */
+    fun addStats(ctx: Context, id: String, c: Int, l: Int, p: Int, ms: Long) {
+        val f = file(ctx, id)
+        if (!f.exists()) return
+        val j = JSONObject(f.readText(Charsets.UTF_8))
+        val cn = j.optJSONObject("counters") ?: JSONObject()
+        cn.put("caught", cn.optLong("caught", 0L) + c)
+        cn.put("lost", cn.optLong("lost", 0L) + l)
+        cn.put("lostOnPurpose", cn.optLong("lostOnPurpose", 0L) + p)
+        j.put("counters", cn)
+        val wm = j.optLong("workMs", j.optLong("learnSec", 0L) * 1000L) + ms
+        j.put("workMs", wm)
+        j.put("learnSec", wm / 1000L)
+        f.writeText(j.toString(), Charsets.UTF_8)
     }
 
     fun setLearning(ctx: Context, id: String, on: Boolean) {

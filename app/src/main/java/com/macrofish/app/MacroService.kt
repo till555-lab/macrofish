@@ -44,7 +44,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.1-beta"
+        const val VERSION = "2.1.1-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -79,6 +79,19 @@ class MacroService : AccessibilityService() {
     private var panelSv: ScrollView? = null
     private var savedScroll = 0
     private var mgr = false
+    private var sumView: TextView? = null
+    private var statsOn = false
+    private var runC = 0
+    private var runL = 0
+    private var runP = 0
+    private var runStart = 0L
+    private var lastTick = 0L
+    private var pendMs = 0L
+    private var statAi: String? = null
+    private var baseC = 0L
+    private var baseL = 0L
+    private var baseP = 0L
+    private var baseMs = 0L
     private var reopen = false
     private var confirmView: View? = null
 
@@ -539,9 +552,9 @@ class MacroService : AccessibilityService() {
                     background = rounded(Color.parseColor("#CC102238"), 10)
                 }
                 val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, false).apply {
-                    gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-                    x = 0
-                    y = dp(84)
+                    gravity = Gravity.BOTTOM or Gravity.START
+                    x = dp(10)
+                    y = dp(10)
                 }
                 if (addOverlay(t, p)) statusView = t
             }
@@ -556,6 +569,125 @@ class MacroService : AccessibilityService() {
     }
 
     // ---- macro on/off ----
+    // ---- statistics: this run / all time, summary at the top of the screen ----
+    private val sp by lazy { getSharedPreferences("mfstats", MODE_PRIVATE) }
+    private fun sumAll(): Boolean = prefs.getBoolean("sumAll", false)
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!statsOn) return
+            val t = System.currentTimeMillis()
+            pendMs += t - lastTick
+            lastTick = t
+            if (pendMs >= 30000) flushStats(0, 0, 0)
+            refreshSummary()
+            main.postDelayed(this, 1000)
+        }
+    }
+
+    private fun beginStats() {
+        runC = 0
+        runL = 0
+        runP = 0
+        runStart = System.currentTimeMillis()
+        lastTick = runStart
+        pendMs = 0L
+        statAi = if (aiMode()) prefs.getString("aiId", null) else null
+        val ai = statAi?.let { Macros.get(this, it) }
+        if (ai != null) {
+            baseC = ai.caught
+            baseL = ai.lost
+            baseP = ai.purpose
+            baseMs = ai.workMs
+        } else {
+            statAi = null
+            baseC = sp.getLong("c", 0L)
+            baseL = sp.getLong("l", 0L)
+            baseP = sp.getLong("p", 0L)
+            baseMs = sp.getLong("ms", 0L)
+        }
+        statsOn = true
+        showSummary()
+        main.postDelayed(ticker, 1000)
+    }
+
+    private fun endStats() {
+        if (!statsOn) return
+        statsOn = false
+        pendMs += System.currentTimeMillis() - lastTick
+        flushStats(0, 0, 0)
+        removeView(sumView)
+        sumView = null
+    }
+
+    private fun flushStats(c: Int, l: Int, p: Int) {
+        val ms = pendMs
+        pendMs = 0L
+        if (c == 0 && l == 0 && p == 0 && ms == 0L) return
+        baseC += c
+        baseL += l
+        baseP += p
+        baseMs += ms
+        try {
+            val id = statAi
+            if (id == null) {
+                sp.edit().putLong("c", baseC).putLong("l", baseL).putLong("p", baseP).putLong("ms", baseMs).apply()
+            } else {
+                Macros.addStats(this, id, c, l, p, ms)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Called by the engine after every minigame: caught or not. */
+    fun fishResult(caught: Boolean) {
+        main.post {
+            if (!statsOn) return@post
+            if (caught) runC++ else runL++
+            flushStats(if (caught) 1 else 0, if (caught) 0 else 1, 0)
+            refreshSummary()
+        }
+    }
+
+    private fun summaryText(): String {
+        val all = sumAll()
+        val c = if (all) baseC else runC.toLong()
+        val l = if (all) baseL else runL.toLong()
+        val p = if (all) baseP else runP.toLong()
+        val ms = if (all) baseMs + pendMs else System.currentTimeMillis() - runStart
+        val ai = statAi?.let { Macros.get(this, it) }
+        val head = (if (ai != null) "ИИ: " + ai.name + " · " else "") + (if (all) "за всё время" else "этот запуск") + " (нажми: переключить)"
+        var line2 = "Время: " + Macros.fmtTime(ms / 1000L)
+        if (ai != null) line2 += " · Вес: " + Macros.fmtSize(ai.bytes) + " · Нейронов: " + ai.neurons
+        return head + "\nПоймано: " + c + " · Не поймано: " + l + " · Специально: " + p + " · Всего: " + (c + l + p) + "\n" + line2
+    }
+
+    private fun refreshSummary() {
+        sumView?.text = summaryText()
+    }
+
+    private fun showSummary() {
+        removeView(sumView)
+        sumView = null
+        val t = TextView(this).apply {
+            text = summaryText()
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = rounded(Color.parseColor("#B0102238"), 10)
+            setOnClickListener {
+                prefs.edit().putBoolean("sumAll", !sumAll()).apply()
+                refreshSummary()
+            }
+        }
+        val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(4)
+        }
+        if (addOverlay(t, p)) sumView = t
+    }
+
     fun startMacro() {
         if (ProjectionService.instance == null) {
             say("Запись экрана отключилась. Разреши её снова: выбери «Весь экран» и «Начать».")
@@ -579,6 +711,7 @@ class MacroService : AccessibilityService() {
         dismissPanel()
         showStopBar()
         engine.start()
+        beginStats()
     }
 
     fun stopMacro() {
@@ -592,6 +725,7 @@ class MacroService : AccessibilityService() {
         main.post {
             // nothing of the macro stays on the screen after it stops
             clearDebug()
+            endStats()
             removeView(statusView)
             statusView = null
             statusText = ""
@@ -790,17 +924,16 @@ class MacroService : AccessibilityService() {
             }
             col.addView(r)
         }
+        col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
         if (ai) {
             val a = activeMacro()
             if (a != null) {
-                col.addView(label("🧠 " + a.name, 16f, Color.WHITE, true))
+                col.addView(label("🧠 " + a.name, 14f, Color.WHITE, true))
                 col.addView(label(Macros.summary(a), 12f, hint))
             } else {
-                col.addView(label("ИИ-макро не выбрано", 16f, Color.WHITE, true))
+                col.addView(label("ИИ-макро не выбрано", 14f, Color.WHITE, true))
                 col.addView(label("Откройте менеджер и выберите макро (▶)", 12f, hint))
             }
-        } else {
-            col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
         }
         col.addView(
             if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
@@ -943,6 +1076,29 @@ class MacroService : AccessibilityService() {
         grow.addView(stepBtn("+", "gapMs", 3000, 500, 500, 10000))
         cur.addView(grow)
 
+        section("Статистика", "stats")
+        cur.addView(btn("Сводка сверху: " + (if (sumAll()) "за всё время" else "этот запуск") + " (сменить)", grey) {
+            prefs.edit().putBoolean("sumAll", !sumAll()).apply()
+            refreshSummary()
+            openPanel()
+        })
+        run {
+            val cc = sp.getLong("c", 0L)
+            val ll = sp.getLong("l", 0L)
+            val pp = sp.getLong("p", 0L)
+            cur.addView(label("Обычный макро (всё время): поймано " + cc + ", не поймано " + ll + ", специально " + pp +
+                ", всего " + (cc + ll + pp) + ", время " + Macros.fmtTime(sp.getLong("ms", 0L) / 1000L), 12f, hint))
+            for (m in Macros.list(this)) {
+                cur.addView(label("ИИ «" + m.name + "»: поймано " + m.caught + ", не поймано " + m.lost + ", специально " + m.purpose +
+                    ", всего " + (m.caught + m.lost + m.purpose) + ", время " + Macros.fmtTime(m.workMs / 1000L), 12f, hint))
+            }
+        }
+        if (!engine.running) cur.addView(btn("Сбросить статистику обычного макро", Color.parseColor("#8E2B2B")) {
+            confirm("Сбросить всю статистику обычного макро (рыбы и время)? Вернуть нельзя.") {
+                sp.edit().clear().apply()
+                openPanel()
+            }
+        })
         section("Кнопки и нажатия", "btns")
         cur.addView(btn("Интервал SHAKE: " + String.format(Locale.US, "%.2f", shakeMs() / 1000.0) + " с (изменить)", grey) {
             launchDialog("interval", "shakeMs")

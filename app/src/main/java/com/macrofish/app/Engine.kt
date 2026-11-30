@@ -140,7 +140,8 @@ class Engine(private val svc: MacroService) {
             svc.status("жду SHAKE / мини-игру")
             if (waitShake(proj)) {
                 fails = 0
-                minigame(proj)
+                val played = minigame(proj)
+                if (played && alive()) judge(proj)
                 svc.status("пауза после рыбы")
                 pauseMs(svc.gapMs())
             } else {
@@ -240,7 +241,11 @@ class Engine(private val svc: MacroService) {
         var step = 0
         var lastStepAt = 0L
         // the allowed strip: the bait line (y ~ 0.72h), small steps along it
-        val bait = floatArrayOf(0.39f, 0.43f, 0.47f, 0.51f, 0.55f, 0.59f)
+        // whole line, past the colon and the number to the end of the text; then a second row a bit higher
+        val xs = floatArrayOf(0.30f, 0.335f, 0.37f, 0.405f, 0.44f, 0.475f, 0.51f, 0.545f, 0.58f, 0.615f, 0.65f, 0.685f, 0.72f)
+        val pts = ArrayList<FloatArray>()
+        for (x in xs) pts.add(floatArrayOf(x, 0.723f))
+        for (x in xs.reversed()) pts.add(floatArrayOf(x, 0.695f))
         while (alive()) {
             proj.next()
             val obs = proj.withFrame { Vision.observe(it) }
@@ -309,14 +314,16 @@ class Engine(private val svc: MacroService) {
                 continue
             }
             miss++
-            if (shakes == 0 && now() - t0 > 18000) return false
+            // recast only after the whole strip was walked (or after 50 s at the latest)
+            if (shakes == 0 && ((now() - t0 > 18000 && step >= pts.size) || now() - t0 > 50000)) return false
             // SHAKE was there a moment ago and is gone: the minigame may start any second, wait (do not recast)
             if (shakes > 0 && now() - lastSeen > 6500) return false
             // not found: walk along the allowed bait line in small steps, checking after each one
             val quiet = shakes == 0 || now() - lastSeen > 3500
-            if (miss >= 10 && quiet && now() - lastStepAt > 700) {
+            if (miss >= 10 && quiet && now() - lastStepAt > 500) {
                 svc.status("SHAKE не нашёл: шаг по строке наживки")
-                svc.tap(proj.w * bait[step % bait.size] + jit(4), proj.h * 0.723f + jit(4), rr(45, 95).toLong())
+                val q = pts[step % pts.size]
+                svc.tap(proj.w * q[0] + jit(4), proj.h * q[1] + jit(4), rr(45, 95).toLong())
                 step++
                 lastStepAt = now()
                 pause(250, 350)
@@ -333,7 +340,28 @@ class Engine(private val svc: MacroService) {
      * far from it with a long hold / release. Speeds are measured by itself. If the bar cannot be seen,
      * it presses at random for a while.
      */
-    private fun minigame(proj: FrameSource) {
+    /** After a minigame: the message "You just caught ..." at the bottom = caught, no message = lost. */
+    private fun judge(proj: FrameSource) {
+        svc.status("смотрю: поймал или нет")
+        var tries = 0
+        while (alive() && tries < 4) {
+            proj.next()
+            val bmp = proj.withFrame { it.toBitmap(0.45f) }
+            if (bmp != null) {
+                val ok = Ocr.hasCaught(bmp)
+                bmp.recycle()
+                if (ok) {
+                    svc.fishResult(true)
+                    return
+                }
+            }
+            tries++
+            nap(450)
+        }
+        if (alive()) svc.fishResult(false)
+    }
+
+    private fun minigame(proj: FrameSource): Boolean {
         val t0 = now()
         val slipAtInit = if (rnd.nextDouble() < svc.pFail()) t0 + rr(2500, 6500) else Long.MAX_VALUE
         var slipAt = slipAtInit
@@ -367,6 +395,7 @@ class Engine(private val svc: MacroService) {
         var lastBiasT = 0L
         val trackL = proj.w * 0.319f
         val trackR = proj.w * 0.680f
+        var played = false
 
         while (alive() && now() - t0 < 90_000) {
             proj.next()
@@ -384,6 +413,7 @@ class Engine(private val svc: MacroService) {
                 continue
             }
             inactiveSince = 0L
+            played = true
             val bars = obs.bars
             if (svc.dbgOn() && t - lastDbg > 70) {
                 lastDbg = t
@@ -552,5 +582,6 @@ class Engine(private val svc: MacroService) {
         svc.holdUp()
         svc.debug(null, proj.h)
         svc.status(null)
+        return played
     }
 }
