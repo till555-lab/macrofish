@@ -1,0 +1,155 @@
+package com.macrofish.app
+
+import android.content.Context
+import org.json.JSONObject
+import java.io.File
+import java.util.Random
+
+/** AI-macro files (2.1: only the file / manager side, no learning yet). One .json per macro in filesDir/macros. */
+object Macros {
+
+    class Info(
+        val id: String,
+        val name: String,
+        val learnSec: Long,
+        val neurons: Long,
+        val learning: Boolean,
+        val bytes: Long
+    )
+
+    fun dir(ctx: Context): File = File(ctx.filesDir, "macros").also { it.mkdirs() }
+
+    fun file(ctx: Context, id: String): File = File(dir(ctx), "$id.json")
+
+    private fun newId(ctx: Context): String {
+        val r = Random()
+        while (true) {
+            val id = "m" + java.lang.Long.toString(System.currentTimeMillis(), 36) + r.nextInt(1296).toString(36)
+            if (!file(ctx, id).exists()) return id
+        }
+    }
+
+    private fun parse(id: String, f: File): Info? {
+        return try {
+            val j = JSONObject(f.readText(Charsets.UTF_8))
+            Info(
+                id, j.optString("name", id), j.optLong("learnSec", 0L), j.optLong("neurons", 0L),
+                j.optBoolean("learning", true), f.length()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun list(ctx: Context): List<Info> {
+        val out = ArrayList<Info>()
+        val fs = dir(ctx).listFiles() ?: return out
+        for (f in fs.sortedBy { it.lastModified() }) {
+            if (!f.name.endsWith(".json")) continue
+            parse(f.name.removeSuffix(".json"), f)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    fun get(ctx: Context, id: String): Info? {
+        val f = file(ctx, id)
+        return if (f.exists()) parse(id, f) else null
+    }
+
+    private fun uniqueName(ctx: Context, want: String): String {
+        val names = list(ctx).map { it.name.lowercase() }.toSet()
+        var n = want.trim().ifEmpty { "Макро" }.take(24)
+        if (n.lowercase() !in names) return n
+        val base = n
+        var i = 2
+        while (true) {
+            n = "$base ($i)"
+            if (n.lowercase() !in names) return n
+            i++
+        }
+    }
+
+    private fun blank(name: String): JSONObject = JSONObject().apply {
+        put("v", 1)
+        put("name", name)
+        put("learnSec", 0)
+        put("neurons", 0)
+        put("learning", true)
+        put("params", JSONObject())
+        put("counters", JSONObject().apply {
+            put("caught", 0); put("lost", 0); put("lostOnPurpose", 0); put("casts", 0)
+        })
+        put("created", System.currentTimeMillis())
+    }
+
+    fun create(ctx: Context, name: String): Info? {
+        val id = newId(ctx)
+        val n = uniqueName(ctx, name)
+        file(ctx, id).writeText(blank(n).toString(), Charsets.UTF_8)
+        return get(ctx, id)
+    }
+
+    /** Full duplicate under a new name (all data is kept). */
+    fun copy(ctx: Context, srcId: String, name: String): Info? {
+        val src = file(ctx, srcId)
+        if (!src.exists()) return null
+        val j = JSONObject(src.readText(Charsets.UTF_8))
+        j.put("name", uniqueName(ctx, name))
+        j.put("created", System.currentTimeMillis())
+        val id = newId(ctx)
+        file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
+        return get(ctx, id)
+    }
+
+    fun delete(ctx: Context, id: String) {
+        file(ctx, id).delete()
+    }
+
+    fun setLearning(ctx: Context, id: String, on: Boolean) {
+        val f = file(ctx, id)
+        if (!f.exists()) return
+        val j = JSONObject(f.readText(Charsets.UTF_8))
+        j.put("learning", on)
+        f.writeText(j.toString(), Charsets.UTF_8)
+    }
+
+    /** Takes the text of an imported file (json). Returns the new macro or null if it is not a macro file. */
+    fun importText(ctx: Context, text: String): Info? {
+        return try {
+            val j = JSONObject(text.trim().removePrefix("\uFEFF"))
+            val name = j.optString("name", "")
+            if (name.isEmpty()) return null
+            j.put("name", uniqueName(ctx, name))
+            val id = newId(ctx)
+            file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
+            get(ctx, id)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 5д.5ч.5м.5с: only the units that exist (from the biggest non-zero one down). */
+    fun fmtTime(sec: Long): String {
+        var s = if (sec < 0) 0L else sec
+        val d = s / 86400
+        s %= 86400
+        val h = s / 3600
+        s %= 3600
+        val m = s / 60
+        s %= 60
+        return when {
+            d > 0 -> "${d}д.${h}ч.${m}м.${s}с"
+            h > 0 -> "${h}ч.${m}м.${s}с"
+            m > 0 -> "${m}м.${s}с"
+            else -> "${s}с"
+        }
+    }
+
+    fun fmtSize(b: Long): String = when {
+        b >= 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f МБ", b / 1048576.0)
+        b >= 1024 -> String.format(java.util.Locale.US, "%.1f КБ", b / 1024.0)
+        else -> "$b Б"
+    }
+
+    fun summary(i: Info): String = fmtTime(i.learnSec) + " · " + fmtSize(i.bytes) + ", нейронов — " + i.neurons
+}

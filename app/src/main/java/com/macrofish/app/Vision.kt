@@ -395,13 +395,24 @@ object Ocr {
         return 0
     }
 
-    /** Places where a SHAKE word is NOT the button: top bar, chat, hotbar, "Touch To Open" / inventory area. */
-    private fun allowed(fx: Float, fy: Float): Boolean {
-        if (fy < 0.10f) return false
-        if (fx < 0.27f && fy < 0.22f) return false
-        if (fy > 0.848f) return false
-        if (fx > 0.40f && fx < 0.60f && fy > 0.765f) return false
-        return true
+    /**
+     * Press zones (fractions of the screen, from Timofey's drawing): 0 = never (top bar, hotbar and everything below it,
+     * "Touch To Open" under the bait text, the macro's own button, the "..." corner), 2 = free (most of the centre),
+     * 1 = careful (under the chat, lower left corner, the bait line / strip above the hotbar, next to the cast button):
+     * only used when nothing was found in the free zone.
+     */
+    fun zone(fx: Float, fy: Float): Int {
+        if (fy < 0.10f) return 0
+        if (fy > 0.848f) return 0
+        if (fx < 0.06f) return 0
+        if (fx > 0.93f && fy < 0.20f) return 0
+        if (fx > 0.40f && fx < 0.60f && fy > 0.765f) return 0
+        if (fy < 0.26f) return 1
+        if (fx < 0.27f && fy < 0.32f) return 1
+        if (fx < 0.30f && fy > 0.68f) return 1
+        if (fy > 0.68f) return 1
+        if (fx > 0.74f && fy > 0.55f) return 1
+        return 2
     }
 
     /** Returns (x, y, grade) of the SHAKE button text in bitmap coordinates (grade 2 sure, 1 weak), or null. */
@@ -417,12 +428,17 @@ object Ocr {
         if (!latch.await(3, TimeUnit.SECONDS)) return null
         val t = result ?: return null
         var best: FloatArray? = null
+        var bestZ = 0
         var bestG = 0
         var bestH = -1
         fun consider(g: Int, bb: android.graphics.Rect?) {
             if (g == 0 || bb == null) return
-            if (!allowed(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)) return
-            if (g > bestG || (g == bestG && bb.height() > bestH)) {
+            val z = zone(bb.exactCenterX() / bmp.width, bb.exactCenterY() / bmp.height)
+            if (z == 0) return
+            // surer reading first; then a free-zone find beats a careful-zone find; then the bigger word
+            val better = g > bestG || (g == bestG && (z > bestZ || (z == bestZ && bb.height() > bestH)))
+            if (better) {
+                bestZ = z
                 bestG = g
                 bestH = bb.height()
                 best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY(), g.toFloat())
@@ -464,7 +480,7 @@ object Ocr {
             if (bb == null || !ok(s)) return
             val fx = bb.exactCenterX() / bmp.width
             val fy = bb.exactCenterY() / bmp.height
-            if (fx < 0.30f || fx > 0.70f || fy < 0.45f || fy > 0.72f) return
+            if (fx < 0.20f || fx > 0.80f || fy < 0.30f || fy > 0.80f) return
             if (bb.height() > bestH) {
                 bestH = bb.height()
                 best = floatArrayOf(bb.exactCenterX(), bb.exactCenterY())

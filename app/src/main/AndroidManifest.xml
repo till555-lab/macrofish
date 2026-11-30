@@ -23,6 +23,19 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".DialogActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <provider
+            android:name=".ShareProvider"
+            android:authorities="com.macrofish.app.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <service
             android:name=".ProjectionService"
             android:exported="false"

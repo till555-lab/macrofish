@@ -81,6 +81,18 @@ class Engine(private val svc: MacroService) {
         }
     }
 
+    /** The tap interval from the menu (SHAKE / PULL!), random within +-20 %. */
+    private fun pauseGap(ms: Long) {
+        val j = (ms * 0.2).toLong()
+        pauseMs((ms - j + (if (j > 0) rnd.nextInt((2 * j + 1).toInt()) else 0)).coerceAtLeast(1L))
+    }
+
+    /** Duty (share of time held) for the bar: f0 keeps it still; the further the fish, the nearer to a full hold / release. */
+    private fun duty(err: Double, f0: Double, far: Double): Double {
+        val x = (Math.abs(err) / far).coerceIn(0.0, 1.0)
+        return if (err >= 0) f0 + (1.0 - f0) * x else f0 - f0 * x
+    }
+
     private fun pauseMs(ms: Long) {
         var left = ms
         while (left > 0 && alive()) {
@@ -175,10 +187,10 @@ class Engine(private val svc: MacroService) {
             if (hit != null) {
                 svc.status("гарпун: PULL! жму")
                 svc.tap(hit[0] + jit(6), hit[1] + jit(6), rr(45, 90).toLong())
-                pause(30, 80)
+                pauseGap(svc.pullMs())
             } else {
                 svc.status("гарпун: жду PULL!")
-                nap(30)
+                nap(minOf(30L, svc.pullMs()))
             }
         }
     }
@@ -293,7 +305,7 @@ class Engine(private val svc: MacroService) {
                 shakes++
                 miss = 0
                 lastSeen = now()
-                pause(180, 300)
+                pauseGap(svc.shakeMs())
                 continue
             }
             miss++
@@ -310,7 +322,7 @@ class Engine(private val svc: MacroService) {
                 pause(250, 350)
                 continue
             }
-            nap(80)
+            nap(20)
         }
         return false
     }
@@ -347,6 +359,12 @@ class Engine(private val svc: MacroService) {
         var segRefT = 0L
         var segRefC = 0.0
         val usePulse = svc.pulseOn()
+        var acc = 0.5
+        var slotEnd = 0L
+        var slotHold = false
+        var bias = 0.0
+        var lastErr = 0.0
+        var lastBiasT = 0L
         val trackL = proj.w * 0.319f
         val trackR = proj.w * 0.680f
 
@@ -464,10 +482,10 @@ class Engine(private val svc: MacroService) {
                     }
                 }
                 val known = lastFish >= 0 && t - lastFishT < 1500
-                if (!known && usePulse && calibrated()) {
+                if (!known && usePulse) {
                     // fish is hidden (most likely inside the bar): small careful pulses around "stand still"
-                    val f0 = (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7)
-                    pulseF = f0 + (rnd.nextDouble() - 0.5) * 0.12
+                    val f0 = if (calibrated()) (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7) else 0.5
+                    pulseF = (f0 + bias + (rnd.nextDouble() - 0.5) * 0.12).coerceIn(0.0, 1.0)
                     wantNow = pulseF >= 0.5
                     how = "рыбки нет, подруливаю"
                 } else if (!known) {
@@ -479,7 +497,7 @@ class Engine(private val svc: MacroService) {
                     wantNow = want
                     how = "рыбки нет"
                 } else {
-                    val lead = if (usePulse) 0.15 else 0.12
+                    val lead = if (usePulse) 0.10 else 0.12
                     val pred = c + vel * lead
                     var err = lastFish - pred
                     // "beginner" slips: now and then the macro gets distracted and loses the fish
@@ -488,24 +506,22 @@ class Engine(private val svc: MacroService) {
                         if (t < slipUntil) err = -err else slipAt = Long.MAX_VALUE
                     }
                     val th = bars.half * 0.15
-                    val big = Math.max(bars.half * 1.5, 0.03 * proj.w)
-                    if (usePulse && calibrated() && Math.abs(err) < big) {
-                        // near the fish: pulses. f = share of the time held; f0 = share that keeps the bar still
-                        val f0 = (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7)
-                        val a = Math.abs(err)
-                        // fish inside the bar: only a gentle nudge around "stand still" (never a real hold);
-                        // outside the bar: grows smoothly up to a full hold / release
-                        val edge = 0.17
-                        val share = if (a < bars.half) edge * a / bars.half
-                        else edge + (1 - f0 - edge) * Math.min(1.0, (a - bars.half) / (big - bars.half))
-                        val shareL = if (a < bars.half) edge * a / bars.half
-                        else edge + (f0 - edge) * Math.min(1.0, (a - bars.half) / (big - bars.half))
-                        pulseF = if (err >= 0) f0 + share else f0 - shareL
+                    if (usePulse) {
+                        // the closer the rod is to the fish, the more often and the shorter the presses (100 ms steps);
+                        // only a far fish gets a long hold / release. f0 = share of time that keeps the bar still.
+                        val f0 = if (calibrated()) (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7) else 0.5
+                        val far = Math.max(bars.half * 1.0, 0.02 * proj.w)
+                        val dtI = (if (lastBiasT == 0L) 0L else (t - lastBiasT).coerceIn(0L, 200L)) / 1000.0
+                        lastBiasT = t
+                        if (err * lastErr < 0) bias *= 0.5
+                        lastErr = err
+                        bias = if (Math.abs(err) > far) bias * 0.9 else (bias + (err / far) * dtI * 0.4).coerceIn(-0.2, 0.2)
+                        pulseF = duty(err, (f0 + bias).coerceIn(0.1, 0.9), far)
                         wantNow = pulseF >= 0.5
-                        how = "импульсы"
+                        how = if (Math.abs(err) > far * 0.8) "далеко" else if (calibrated()) "импульсы" else "импульсы, калибровка"
                     } else {
                         wantNow = if (err > th) true else if (err < -th) false else want
-                        how = if (usePulse && !calibrated()) "калибровка" else "далеко"
+                        how = "как в 0.1.7"
                     }
                 }
             }
@@ -514,22 +530,14 @@ class Engine(private val svc: MacroService) {
                 ", " + (if (holding) "ЗАЖАТО" else "отпущено"))
 
             if (pulseF >= 0.0) {
-                // shortest pulse = 100 ms (shorter ones do nothing in the game)
-                val period = 320L
-                val hm = (pulseF * period).toLong()
-                val rm = period - hm
-                if (hm >= 100 && rm >= 100) {
-                    if (!holding) {
-                        svc.holdDown(hx, hy)
-                        holding = true
-                    }
-                    nap(hm)
-                    svc.holdUp()
-                    holding = false
-                    nap(rm)
-                    continue
+                // 100 ms steps (shorter presses do nothing in the game): the share is spread evenly over the steps
+                if (t >= slotEnd) {
+                    acc += pulseF
+                    slotHold = acc >= 1.0
+                    if (slotHold) acc -= 1.0
+                    slotEnd = t + rr(100, 115)
                 }
-                wantNow = hm > period / 2
+                wantNow = slotHold
                 want = wantNow
             }
             if (wantNow && !holding) {
@@ -539,7 +547,7 @@ class Engine(private val svc: MacroService) {
                 svc.holdUp()
                 holding = false
             }
-            nap(rr(20, 35).toLong())
+            nap(rr(15, 25).toLong())
         }
         svc.holdUp()
         svc.debug(null, proj.h)

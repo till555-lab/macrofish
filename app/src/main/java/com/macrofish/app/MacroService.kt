@@ -2,7 +2,9 @@ package com.macrofish.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ClipData
 import android.content.Intent
+import android.net.Uri
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -42,7 +44,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.2.0-beta"
+        const val VERSION = "2.1-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -76,6 +78,9 @@ class MacroService : AccessibilityService() {
     private var shadeHidden = false
     private var panelSv: ScrollView? = null
     private var savedScroll = 0
+    private var mgr = false
+    private var reopen = false
+    private var confirmView: View? = null
 
     @Volatile
     private var holdOn = false
@@ -147,7 +152,7 @@ class MacroService : AccessibilityService() {
 
     /** Pause after a catch / loss before the next cast: menu value, +-0.3 s. */
     fun gapMs(): Long {
-        val b = prefs.getInt("gapMs", 3000).coerceIn(1000, 10000)
+        val b = prefs.getInt("gapMs", 3000).coerceIn(500, 10000)
         return (b + rndJ.nextInt(601) - 300).toLong().coerceAtLeast(500L)
     }
 
@@ -226,7 +231,7 @@ class MacroService : AccessibilityService() {
                         if (shadeHidden) main.post { restoreUi() }
                         if (wasRoblox) {
                             wasRoblox = false
-                            main.post { closePanel() }
+                            main.post { dismissPanel() }
                         }
                     }
                 }
@@ -241,7 +246,7 @@ class MacroService : AccessibilityService() {
     private fun hideForShade() {
         shadeHidden = true
         clearDebug()
-        closePanel()
+        dismissPanel()
         removeView(bubble)
         bubble = null
         hideStopBar()
@@ -458,6 +463,10 @@ class MacroService : AccessibilityService() {
     fun autoMini(): Boolean = prefs.getBoolean("autoMini", true) && !noRecord()
     fun pulseOn(): Boolean = prefs.getBoolean("pulse", true)
     fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
+    fun aiMode(): Boolean = prefs.getBoolean("ai", false)
+    fun shakeMs(): Long = prefs.getInt("shakeMs", 100).coerceIn(10, 10000).toLong()
+    fun pullMs(): Long = prefs.getInt("pullMs", 50).coerceIn(10, 10000).toLong()
+    private fun activeMacro(): Macros.Info? = prefs.getString("aiId", null)?.let { Macros.get(this, it) }
 
     /** xs: track left, track right, rod left, rod right, rod centre, fish (NaN = not seen). null = clear. */
     fun debug(xs: FloatArray?, h: Int) {
@@ -474,7 +483,7 @@ class MacroService : AccessibilityService() {
                     continue
                 }
                 val r = dp(if (i == 5) 13 else 9)
-                val y = h * (if (i == 5) 0.72f else 0.77f)
+                val y = h * (if (i == 5) 0.79f else 0.835f)
                 val v0 = dbgViews[i]
                 if (v0 == null) {
                     val v = View(this).apply {
@@ -563,7 +572,11 @@ class MacroService : AccessibilityService() {
             return
         }
         if (engine.running) return
-        closePanel()
+        if (aiMode() && activeMacro() == null) {
+            say("Выберите ИИ-макро в менеджере (кнопка ▶) или переключитесь на обычный макро.")
+            return
+        }
+        dismissPanel()
         showStopBar()
         engine.start()
     }
@@ -707,7 +720,7 @@ class MacroService : AccessibilityService() {
             x = prefs.getInt("bx2", 0)
             y = prefs.getInt("by2", dp(110))
         }
-        attachDrag(t, p, "bx2", "by2", { true }) { if (panel == null) openPanel() else closePanel() }
+        attachDrag(t, p, "bx2", "by2", { true }) { if (panel == null) openPanel() else dismissPanel() }
         if (addOverlay(t, p)) bubble = t
     }
 
@@ -737,6 +750,10 @@ class MacroService : AccessibilityService() {
         }
 
     private fun openPanel() {
+        if (mgr) {
+            openManager()
+            return
+        }
         closePanel()
         val b = bubble ?: return
         val bl = b.layoutParams as WindowManager.LayoutParams
@@ -748,41 +765,59 @@ class MacroService : AccessibilityService() {
             setPadding(dp(12), dp(8), dp(12), dp(12))
             background = rounded(Color.parseColor("#F2102238"), 14)
         }
-        col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
-        // mode switch, always at the very top
+        val hint = Color.parseColor("#B8C7D9")
+        val ai = aiMode()
         val hMode = harpoonOn()
-        val mrow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-        for (isH in booleanArrayOf(false, true)) {
-            val chip = TextView(this).apply {
-                text = if (isH) "🔱 Гарпун" else "🎣 Рыбалка"
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                setPadding(0, dp(9), 0, dp(9))
-                background = rounded(if (isH == hMode) green else grey, 10)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { marginEnd = dp(4) }
-                setOnClickListener {
-                    if (isH != hMode) {
-                        if (engine.running) stopMacro()
-                        prefs.edit().putBoolean("harpoon", isH).apply()
-                        openPanel()
-                    }
-                }
+        fun chips(labels: List<String>, sel: Int, onPick: (Int) -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
             }
-            mrow.addView(chip)
+            labels.forEachIndexed { i, tx ->
+                r.addView(TextView(this).apply {
+                    text = tx
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(9), 0, dp(9))
+                    background = rounded(if (i == sel) green else grey, 10)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        .apply { marginEnd = dp(4) }
+                    setOnClickListener { if (i != sel) onPick(i) }
+                })
+            }
+            col.addView(r)
         }
-        col.addView(mrow)
+        if (ai) {
+            val a = activeMacro()
+            if (a != null) {
+                col.addView(label("🧠 " + a.name, 16f, Color.WHITE, true))
+                col.addView(label(Macros.summary(a), 12f, hint))
+            } else {
+                col.addView(label("ИИ-макро не выбрано", 16f, Color.WHITE, true))
+                col.addView(label("Откройте менеджер и выберите макро (▶)", 12f, hint))
+            }
+        } else {
+            col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
+        }
         col.addView(
             if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
             else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
         )
-        col.addView(label("Сложность: Новичок", 13f, Color.parseColor("#B8C7D9")))
+        col.addView(label("Макро", 13f, hint))
+        chips(listOf("Обычный макро", "ИИ макро"), if (ai) 1 else 0) { i ->
+            if (engine.running) stopMacro()
+            prefs.edit().putBoolean("ai", i == 1).apply()
+            openPanel()
+        }
+        col.addView(label("Настройки режима", 13f, hint))
+        chips(listOf("🎣 Рыбалка", "🔱 Гарпун"), if (hMode) 1 else 0) { i ->
+            if (engine.running) stopMacro()
+            prefs.edit().putBoolean("harpoon", i == 1).apply()
+            openPanel()
+        }
         var cur: LinearLayout = col
         val dark = Color.parseColor("#24405F")
         fun section(title: String, key: String) {
@@ -813,9 +848,10 @@ class MacroService : AccessibilityService() {
                 openPanel()
             })
         }
+        if (ai) col.addView(btn("🧠 Менеджер ИИ-макро", grey) { openManager() })
         section("Режимы", "modes")
         cur.addView(btn("Запись экрана: " + if (noRecord()) "нет (скриншоты)" else "да (быстро)", grey) { toggleRecord() })
-        cur.addView(btn("Управление: " + if (pulseOn()) "импульсы (новое)" else "как в 0.1.7", grey) {
+        cur.addView(btn("Управление: " + if (pulseOn()) "импульсы (2.1)" else "как в 0.1.7", grey) {
             prefs.edit().putBoolean("pulse", !pulseOn()).apply()
             openPanel()
         })
@@ -903,11 +939,17 @@ class MacroService : AccessibilityService() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(6) }
         }
-        grow.addView(stepBtn("−", "gapMs", 3000, -500, 1000, 10000))
-        grow.addView(stepBtn("+", "gapMs", 3000, 500, 1000, 10000))
+        grow.addView(stepBtn("−", "gapMs", 3000, -500, 500, 10000))
+        grow.addView(stepBtn("+", "gapMs", 3000, 500, 500, 10000))
         cur.addView(grow)
 
         section("Кнопки и нажатия", "btns")
+        cur.addView(btn("Интервал SHAKE: " + String.format(Locale.US, "%.2f", shakeMs() / 1000.0) + " с (изменить)", grey) {
+            launchDialog("interval", "shakeMs")
+        })
+        cur.addView(btn("Интервал PULL!: " + String.format(Locale.US, "%.2f", pullMs() / 1000.0) + " с (изменить)", grey) {
+            launchDialog("interval", "pullMs")
+        })
         val hm = prefs.getBoolean("hm", false)
         cur.addView(btn(if (hm) "Точка зажатия: ваша (задать заново)" else "Точка зажатия: стандартная (задать)", grey) {
             pickHold()
@@ -948,7 +990,7 @@ class MacroService : AccessibilityService() {
                 11f, Color.parseColor("#8FA3B8")
             )
         )
-        cur.addView(btn("Закрыть меню", grey) { closePanel() })
+        cur.addView(btn("Закрыть меню", grey) { dismissPanel() })
         cur.addView(btn("Выйти из MacroFish", Color.parseColor("#6D2B2B")) { exitAll() })
 
         val sv = ScrollView(this).apply { addView(col) }
@@ -971,6 +1013,232 @@ class MacroService : AccessibilityService() {
         removeView(panel)
         panel = null
         panelSv = null
+    }
+
+    // ---- AI-macro manager (2.1: files and buttons only, no learning yet) ----
+    private fun launchDialog(mode: String, key: String? = null) {
+        reopen = true
+        closePanel()
+        try {
+            startActivity(
+                Intent(this, DialogActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    .putExtra("mode", mode).putExtra("key", key)
+            )
+        } catch (_: Throwable) {
+            reopen = false
+            say("Не удалось открыть окно ввода.")
+            main.post { if (bubble != null) openPanel() }
+        }
+    }
+
+    /** Called when the helper screen (file picker / text input) is done. */
+    fun afterDialog(msg: String?) {
+        main.post {
+            if (msg != null) say(msg)
+            if (reopen) {
+                reopen = false
+                if (bubble != null) openPanel()
+            }
+        }
+    }
+
+    private fun confirm(text: String, onYes: () -> Unit) {
+        confirmView?.let { removeView(it) }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rounded(Color.parseColor("#F5102238"), 14)
+        }
+        box.addView(TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(Color.WHITE)
+        })
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(12) }
+        }
+        fun b(t: String, color: Int, yes: Boolean) = TextView(this).apply {
+            this.text = t
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(0, dp(11), 0, dp(11))
+            background = rounded(color, 10)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                confirmView?.let { removeView(it) }
+                confirmView = null
+                if (yes) onYes() else if (mgr) openManager()
+            }
+        }
+        row.addView(b("Нет", Color.parseColor("#33506E"), false))
+        row.addView(b("Да", Color.parseColor("#C62828"), true))
+        box.addView(row)
+        val s = screen()
+        val w = minOf(dp(320), s[0] - dp(32))
+        val p = lp(w, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.CENTER
+            x = 0
+            y = 0
+        }
+        if (addOverlay(box, p)) confirmView = box
+    }
+
+    private fun exportMacro(i: Macros.Info) {
+        val uri = Uri.parse("content://" + ShareProvider.AUTH + "/" + i.id + ".json?n=" + Uri.encode(i.name + ".json"))
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/json"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, i.name)
+            clipData = ClipData.newRawUri("macro", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            closePanel()
+            startActivity(Intent.createChooser(send, "Поделиться макро «" + i.name + "»").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            say("Не удалось открыть «Поделиться».")
+            openManager()
+        }
+    }
+
+    private fun openManager() {
+        if (confirmView != null) return
+        mgr = true
+        closePanel()
+        val b = bubble ?: return
+        val bl = b.layoutParams as WindowManager.LayoutParams
+        val s = screen()
+        val grey = Color.parseColor("#33506E")
+        val green = Color.parseColor("#2E7D32")
+        val red = Color.parseColor("#8E2B2B")
+        val hint = Color.parseColor("#B8C7D9")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            background = rounded(Color.parseColor("#F2102238"), 14)
+        }
+        col.addView(label("Менеджер ИИ-макро", 16f, Color.WHITE, true))
+        col.addView(btn("← Назад в меню", grey) {
+            mgr = false
+            openPanel()
+        })
+        val list = Macros.list(this)
+        val act = prefs.getString("aiId", null)
+        if (list.isEmpty()) {
+            col.addView(label("Макро пока нет. Создайте новый или импортируйте файл.", 13f, hint))
+        }
+        for (m in list) {
+            val isAct = m.id == act
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#24405F"))
+                    cornerRadius = dp(10).toFloat()
+                    if (isAct) setStroke(dp(2), Color.parseColor("#4CAF50"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+            card.addView(TextView(this).apply {
+                text = (if (isAct) "▶ " else "") + m.name
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            card.addView(TextView(this).apply {
+                text = Macros.summary(m)
+                textSize = 12f
+                setTextColor(hint)
+            })
+            card.addView(btn("Остановить обучение: " + if (m.learning) "нет" else "да", if (m.learning) grey else green) {
+                if (m.learning) {
+                    confirm("Вы точно хотите отключить развитие? ИИ больше не будет улучшаться и лучше ловить рыбу.") {
+                        try {
+                            Macros.setLearning(this, m.id, false)
+                        } catch (_: Throwable) {
+                        }
+                        openManager()
+                    }
+                } else {
+                    try {
+                        Macros.setLearning(this, m.id, true)
+                    } catch (_: Throwable) {
+                    }
+                    openManager()
+                }
+            })
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+            fun ib(t: String, color: Int, click: () -> Unit) = TextView(this).apply {
+                text = t
+                textSize = 18f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(8), 0, dp(8))
+                background = rounded(color, 10)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+                setOnClickListener { click() }
+            }
+            row.addView(ib("🗑", red) {
+                confirm("Вы точно хотите удалить макро " + m.name + "? Удаляются все файлы и всё время, проведённое с макро, ничего не останется, вернуть нельзя.") {
+                    Macros.delete(this, m.id)
+                    if (prefs.getString("aiId", null) == m.id) prefs.edit().remove("aiId").apply()
+                    openManager()
+                }
+            })
+            row.addView(ib("⧉", grey) {
+                confirm("Все данные (вес, название и т.д.) сохраняются в новом файле, это будет полностью сдублированный новый ИИ-макро. Вы точно хотите?") {
+                    val r = try {
+                        Macros.copy(this, m.id, m.name + " копия")
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    say(if (r != null) "Создана копия: " + r.name else "Не удалось скопировать.")
+                    openManager()
+                }
+            })
+            row.addView(ib("⬆", grey) { exportMacro(m) })
+            row.addView(ib("▶", if (isAct) green else grey) {
+                prefs.edit().putString("aiId", m.id).putBoolean("ai", true).apply()
+                say("Выбран макро: " + m.name)
+                openManager()
+            })
+            card.addView(row)
+            col.addView(card)
+        }
+        col.addView(btn("＋ Создать новый макро", green) { launchDialog("create") })
+        col.addView(btn("Импортировать макро", grey) { launchDialog("import") })
+        col.addView(btn("Закрыть меню", grey) { dismissPanel() })
+
+        val sv = ScrollView(this).apply { addView(col) }
+        val pw = dp(290)
+        val ph = minOf(dp(460), s[1] - dp(24))
+        val p = lp(pw, ph).apply {
+            x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
+            y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
+        }
+        if (addOverlay(sv, p)) {
+            panel = sv
+            panelSv = sv
+        }
+    }
+
+    /** Closes the menu / manager for good (the next tap on the fish opens the plain menu). */
+    private fun dismissPanel() {
+        mgr = false
+        confirmView?.let { removeView(it) }
+        confirmView = null
+        closePanel()
     }
 
     // ---- big "stop" button ----
@@ -1035,7 +1303,7 @@ class MacroService : AccessibilityService() {
     )
 
     private fun pickPoint(flag: String, kx: String, ky: String, text: String, done: String) {
-        closePanel()
+        dismissPanel()
         val v = TextView(this).apply {
             this.text = text
             textSize = 20f
@@ -1062,7 +1330,7 @@ class MacroService : AccessibilityService() {
     }
 
     private fun removeAll() {
-        closePanel()
+        dismissPanel()
         hideStopBar()
         removeView(bubble)
         removeView(catcher)
