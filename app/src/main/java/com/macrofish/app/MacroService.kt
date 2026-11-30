@@ -2,7 +2,6 @@ package com.macrofish.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
-import android.content.ComponentName
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Bitmap
@@ -11,11 +10,9 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -45,7 +42,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "0.1.9-beta"
+        const val VERSION = "0.2.0-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -69,6 +66,7 @@ class MacroService : AccessibilityService() {
     private var stopBar: TextView? = null
     private var catcher: View? = null
     private var holdMark: View? = null
+    private val tapMarks = ArrayList<View>()
     private var editMode = false
     private var sayView: TextView? = null
     private var statusView: TextView? = null
@@ -128,6 +126,14 @@ class MacroService : AccessibilityService() {
             Pair(prefs.getFloat("jx", 0.879f) * w, prefs.getFloat("jy", 0.87f) * h)
         } else {
             Pair(0.879f * w, 0.87f * h)
+        }
+
+    /** Where the minigame hold is pressed (default: upper right; can be set by hand). */
+    fun holdPoint(w: Int, h: Int): Pair<Float, Float> =
+        if (prefs.getBoolean("hm", false)) {
+            Pair(prefs.getFloat("hxp", 0.70f) * w, prefs.getFloat("hyp", 0.30f) * h)
+        } else {
+            Pair(0.70f * w, 0.30f * h)
         }
 
     fun castMs(): Int = prefs.getInt("castMs", 600).coerceIn(200, 3000)
@@ -303,26 +309,6 @@ class MacroService : AccessibilityService() {
         return out
     }
 
-    /** kind 0 = battery list, 1 = Xiaomi autostart; falls back to the app's own settings page. */
-    private fun openSys(kind: Int) {
-        val i = if (kind == 0) Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-        else Intent().setComponent(
-            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
-        )
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            startActivity(i)
-        } catch (_: Throwable) {
-            try {
-                startActivity(
-                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
     private fun toggleRecord() {
         if (!noRecord()) {
             if (Build.VERSION.SDK_INT < 30) {
@@ -372,7 +358,13 @@ class MacroService : AccessibilityService() {
             val cx = clampX(x)
             val cy = clampY(y)
             val mark = markAdd(cx, cy)
-            if (mark != null) main.postDelayed({ removeView(mark) }, maxOf(dur, 500L))
+            if (mark != null) {
+                tapMarks.add(mark)
+                main.postDelayed({
+                    removeView(mark)
+                    tapMarks.remove(mark)
+                }, maxOf(dur, 500L))
+            }
             val p = Path().apply { moveTo(cx, cy) }
             val g = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceAtLeast(1)))
@@ -469,6 +461,7 @@ class MacroService : AccessibilityService() {
 
     /** xs: track left, track right, rod left, rod right, rod centre, fish (NaN = not seen). null = clear. */
     fun debug(xs: FloatArray?, h: Int) {
+        if (xs != null && !engine.running) return
         main.post {
             val colors = intArrayOf(
                 Color.YELLOW, Color.YELLOW, Color.GREEN, Color.GREEN, Color.CYAN, Color.RED
@@ -513,6 +506,8 @@ class MacroService : AccessibilityService() {
 
     /** A status line under the top edge (only while "what the macro sees" is on). null = hide. */
     fun status(s: String?) {
+        // nothing is drawn while the macro is not running (late calls after a stop)
+        if (s != null && !engine.running) return
         val text = s ?: ""
         if (text == statusText) return
         statusText = text
@@ -575,10 +570,22 @@ class MacroService : AccessibilityService() {
 
     fun stopMacro() {
         engine.stop()
+        // clear at once and once more a moment later (catches anything still in flight)
+        onEngineStopped()
+        main.postDelayed({ onEngineStopped() }, 500)
     }
 
     fun onEngineStopped() {
         main.post {
+            // nothing of the macro stays on the screen after it stops
+            clearDebug()
+            removeView(statusView)
+            statusView = null
+            statusText = ""
+            removeView(holdMark)
+            holdMark = null
+            for (m in tapMarks) removeView(m)
+            tapMarks.clear()
             if (!editMode) hideStopBar()
             if (panel != null) openPanel()
         }
@@ -742,6 +749,35 @@ class MacroService : AccessibilityService() {
             background = rounded(Color.parseColor("#F2102238"), 14)
         }
         col.addView(label("MacroFish $VERSION", 16f, Color.WHITE, true))
+        // mode switch, always at the very top
+        val hMode = harpoonOn()
+        val mrow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        for (isH in booleanArrayOf(false, true)) {
+            val chip = TextView(this).apply {
+                text = if (isH) "🔱 Гарпун" else "🎣 Рыбалка"
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
+                background = rounded(if (isH == hMode) green else grey, 10)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { marginEnd = dp(4) }
+                setOnClickListener {
+                    if (isH != hMode) {
+                        if (engine.running) stopMacro()
+                        prefs.edit().putBoolean("harpoon", isH).apply()
+                        openPanel()
+                    }
+                }
+            }
+            mrow.addView(chip)
+        }
+        col.addView(mrow)
         col.addView(
             if (engine.running) btn("■ ВЫКЛЮЧИТЬ", Color.parseColor("#C62828")) { stopMacro() }
             else btn("▶ ВКЛЮЧИТЬ", green) { startMacro() }
@@ -761,23 +797,23 @@ class MacroService : AccessibilityService() {
             cur = box
         }
 
-        col.addView(btn("Авто-заброс: " + if (autoCast()) "да" else "нет", grey) {
-            prefs.edit().putBoolean("autoCast", !autoCast()).apply()
-            openPanel()
-        })
-        col.addView(btn("Авто-SHAKE: " + if (autoShake()) "да" else "нет", grey) {
-            prefs.edit().putBoolean("autoShake", !autoShake()).apply()
-            openPanel()
-        })
-        col.addView(btn("Авто-ловля рыбы: " + if (autoMini()) "да" else "нет", grey) {
-            prefs.edit().putBoolean("autoMini", !autoMini()).apply()
-            openPanel()
-        })
+        if (hMode) {
+            col.addView(label("Гарпун: макрос ничего не трогает, пока не увидит PULL!, и жмёт по ней. Целитесь и стреляйте сами.", 12f, Color.parseColor("#B8C7D9")))
+        } else {
+            col.addView(btn("Авто-заброс: " + if (autoCast()) "да" else "нет", grey) {
+                prefs.edit().putBoolean("autoCast", !autoCast()).apply()
+                openPanel()
+            })
+            col.addView(btn("Авто-SHAKE: " + if (autoShake()) "да" else "нет", grey) {
+                prefs.edit().putBoolean("autoShake", !autoShake()).apply()
+                openPanel()
+            })
+            col.addView(btn("Авто-ловля рыбы: " + if (autoMini()) "да" else "нет", grey) {
+                prefs.edit().putBoolean("autoMini", !autoMini()).apply()
+                openPanel()
+            })
+        }
         section("Режимы", "modes")
-        cur.addView(btn("Режим гарпуна: " + if (harpoonOn()) "да" else "нет", grey) {
-            prefs.edit().putBoolean("harpoon", !harpoonOn()).apply()
-            openPanel()
-        })
         cur.addView(btn("Запись экрана: " + if (noRecord()) "нет (скриншоты)" else "да (быстро)", grey) { toggleRecord() })
         cur.addView(btn("Управление: " + if (pulseOn()) "импульсы (новое)" else "как в 0.1.7", grey) {
             prefs.edit().putBoolean("pulse", !pulseOn()).apply()
@@ -872,6 +908,16 @@ class MacroService : AccessibilityService() {
         cur.addView(grow)
 
         section("Кнопки и нажатия", "btns")
+        val hm = prefs.getBoolean("hm", false)
+        cur.addView(btn(if (hm) "Точка зажатия: ваша (задать заново)" else "Точка зажатия: стандартная (задать)", grey) {
+            pickHold()
+        })
+        if (hm) {
+            cur.addView(btn("Сбросить точку зажатия", grey) {
+                prefs.edit().putBoolean("hm", false).apply()
+                openPanel()
+            })
+        }
         val jm = prefs.getBoolean("jm", false)
         cur.addView(btn(if (jm) "Кнопка прыжка: ваша (задать заново)" else "Кнопка прыжка: стандартная (задать)", grey) {
             pickJump()
@@ -895,9 +941,6 @@ class MacroService : AccessibilityService() {
             prefs.edit().putBoolean("marks", !marks).apply()
             openPanel()
         })
-        section("Работа в фоне", "bg")
-        cur.addView(btn("Автозапуск (Xiaomi)", grey) { openSys(1) })
-        cur.addView(btn("Батарея: без ограничений", grey) { openSys(0) })
         cur = col
         cur.addView(
             label(
@@ -983,11 +1026,18 @@ class MacroService : AccessibilityService() {
         Thread { afkJump(sc[0], sc[1]) }.start()
     }
 
-    // ---- manual jump button ----
-    private fun pickJump() {
+    // ---- manual points (jump button, hold point) ----
+    private fun pickJump() = pickPoint("jm", "jx", "jy", "Нажмите на экран там, где находится кнопка прыжка", "Кнопка прыжка сохранена")
+
+    private fun pickHold() = pickPoint(
+        "hm", "hxp", "hyp",
+        "Нажмите там, где зажатие не крутит камеру (например, на кнопку в углу)", "Точка зажатия сохранена"
+    )
+
+    private fun pickPoint(flag: String, kx: String, ky: String, text: String, done: String) {
         closePanel()
         val v = TextView(this).apply {
-            text = "Нажмите на экран там, где находится кнопка прыжка"
+            this.text = text
             textSize = 20f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -1000,11 +1050,11 @@ class MacroService : AccessibilityService() {
         v.setOnTouchListener { _, e ->
             if (e.action == MotionEvent.ACTION_UP) {
                 val s = screen()
-                prefs.edit().putBoolean("jm", true)
-                    .putFloat("jx", e.rawX / s[0]).putFloat("jy", e.rawY / s[1]).apply()
+                prefs.edit().putBoolean(flag, true)
+                    .putFloat(kx, e.rawX / s[0]).putFloat(ky, e.rawY / s[1]).apply()
                 removeView(v)
                 catcher = null
-                say("Кнопка прыжка сохранена")
+                say(done)
             }
             true
         }

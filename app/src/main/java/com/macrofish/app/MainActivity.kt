@@ -57,11 +57,10 @@ class MainActivity : Activity() {
                     if (!isFinishing && !capturing && MacroService.instance != null) route()
                 }, 1200)
             }
-            !autoStarted -> {
+            else -> {
                 autoStarted = true
-                startCapture()
+                showReady()
             }
-            else -> showReady()
         }
     }
 
@@ -192,24 +191,8 @@ class MainActivity : Activity() {
                     "«Разрешить ограниченные настройки», потом снова включите MacroFish.",
                 14f, false, Color.parseColor("#B8C7D9")
             ),
-            button("Автозапуск (Xiaomi)", Color.parseColor("#33506E")) {
-                try {
-                    startActivity(
-                        Intent().setComponent(
-                            ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
-                        )
-                    )
-                } catch (_: Throwable) {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                }
-            },
-            button("Батарея: без ограничений", Color.parseColor("#33506E")) {
-                try {
-                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                } catch (_: Throwable) {
-                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-                }
-            },
+            button("Автозапуск (Xiaomi)", Color.parseColor("#33506E")) { openAutostart() },
+            button("Батарея: без ограничений", Color.parseColor("#33506E")) { openBattery() },
             button("Открыть «О приложении»", Color.parseColor("#33506E")) {
                 startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
@@ -223,6 +206,26 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun openAutostart() {
+        try {
+            startActivity(
+                Intent().setComponent(
+                    ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
+                )
+            )
+        } catch (_: Throwable) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+    }
+
+    private fun openBattery() {
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (_: Throwable) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }
+    }
+
     private fun showReady() {
         show(
             tv("🎣 MacroFish", 30f, true),
@@ -231,7 +234,13 @@ class MainActivity : Activity() {
                     "и откройте Fisch. Меню с рыбкой 🐟 появится поверх игры.",
                 16f
             ),
-            button("Запустить MacroFish", Color.parseColor("#2E7D32")) { startCapture() }
+            button("Запустить MacroFish", Color.parseColor("#2E7D32")) { startCapture() },
+            tv(
+                "Чтобы телефон не останавливал MacroFish: включите автозапуск и поставьте батарею «Без ограничений».",
+                14f, false, Color.parseColor("#B8C7D9")
+            ),
+            button("Автозапуск (Xiaomi)", Color.parseColor("#33506E")) { openAutostart() },
+            button("Батарея: без ограничений", Color.parseColor("#33506E")) { openBattery() }
         )
     }
 

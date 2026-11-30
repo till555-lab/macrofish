@@ -150,9 +150,12 @@ class Engine(private val svc: MacroService) {
 
     /** Harpoon mode: touches nothing until the round PULL! button shows up, then taps it again and again. */
     private fun harpoon(proj: FrameSource) {
+        var lastHit: FloatArray? = null
+        var lastHitAt = 0L
+        var repeats = 0
         while (alive()) {
             proj.next()
-            val bmp = proj.withFrame { it.toBitmap(0.45f) }
+            val bmp = proj.withFrame { it.toBitmap(0.4f) }
             var hit: FloatArray? = null
             if (bmp != null) {
                 val k = proj.w.toFloat() / bmp.width
@@ -160,13 +163,22 @@ class Engine(private val svc: MacroService) {
                 if (p != null) hit = floatArrayOf(p[0] * k, p[1] * k)
                 bmp.recycle()
             }
+            if (hit == null && lastHit != null && now() - lastHitAt < 500 && repeats < 2) {
+                // the button was there a moment ago and the reading missed once: press where it was
+                hit = lastHit
+                repeats++
+            } else if (hit != null) {
+                lastHit = hit
+                lastHitAt = now()
+                repeats = 0
+            }
             if (hit != null) {
                 svc.status("гарпун: PULL! жму")
                 svc.tap(hit[0] + jit(6), hit[1] + jit(6), rr(45, 90).toLong())
-                pause(60, 130)
+                pause(30, 80)
             } else {
                 svc.status("гарпун: жду PULL!")
-                nap(120)
+                nap(30)
             }
         }
     }
@@ -314,8 +326,9 @@ class Engine(private val svc: MacroService) {
         val slipAtInit = if (rnd.nextDouble() < svc.pFail()) t0 + rr(2500, 6500) else Long.MAX_VALUE
         var slipAt = slipAtInit
         var slipUntil = 0L
-        val hx = proj.w * 0.70f + jit(12)
-        val hy = proj.h * 0.30f + jit(12)
+        val hpt = svc.holdPoint(proj.w, proj.h)
+        val hx = hpt.first + jit(6)
+        val hy = hpt.second + jit(6)
         var holding = false
         var want = false
         var lastC = -1.0
@@ -451,7 +464,13 @@ class Engine(private val svc: MacroService) {
                     }
                 }
                 val known = lastFish >= 0 && t - lastFishT < 1500
-                if (!known) {
+                if (!known && usePulse && calibrated()) {
+                    // fish is hidden (most likely inside the bar): small careful pulses around "stand still"
+                    val f0 = (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7)
+                    pulseF = f0 + (rnd.nextDouble() - 0.5) * 0.12
+                    wantNow = pulseF >= 0.5
+                    how = "рыбки нет, подруливаю"
+                } else if (!known) {
                     // fish is not visible (inside the bar / hidden): hover with alternating holds
                     if (t >= swapAt) {
                         want = !want
@@ -472,9 +491,16 @@ class Engine(private val svc: MacroService) {
                     val big = Math.max(bars.half * 1.5, 0.03 * proj.w)
                     if (usePulse && calibrated() && Math.abs(err) < big) {
                         // near the fish: pulses. f = share of the time held; f0 = share that keeps the bar still
-                        val f0 = (-vDn / (vUp - vDn)).coerceIn(0.25, 0.75)
-                        val k = Math.min(1.0, Math.abs(err) / big)
-                        pulseF = if (err >= 0) f0 + (1 - f0) * k else f0 * (1 - k)
+                        val f0 = (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7)
+                        val a = Math.abs(err)
+                        // fish inside the bar: only a gentle nudge around "stand still" (never a real hold);
+                        // outside the bar: grows smoothly up to a full hold / release
+                        val edge = 0.17
+                        val share = if (a < bars.half) edge * a / bars.half
+                        else edge + (1 - f0 - edge) * Math.min(1.0, (a - bars.half) / (big - bars.half))
+                        val shareL = if (a < bars.half) edge * a / bars.half
+                        else edge + (f0 - edge) * Math.min(1.0, (a - bars.half) / (big - bars.half))
+                        pulseF = if (err >= 0) f0 + share else f0 - shareL
                         wantNow = pulseF >= 0.5
                         how = "импульсы"
                     } else {
@@ -489,7 +515,7 @@ class Engine(private val svc: MacroService) {
 
             if (pulseF >= 0.0) {
                 // shortest pulse = 100 ms (shorter ones do nothing in the game)
-                val period = 300L
+                val period = 320L
                 val hm = (pulseF * period).toLong()
                 val rm = period - hm
                 if (hm >= 100 && rm >= 100) {
