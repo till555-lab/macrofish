@@ -18,7 +18,8 @@ object Macros {
         val caught: Long = 0L,
         val lost: Long = 0L,
         val purpose: Long = 0L,
-        val workMs: Long = 0L
+        val workMs: Long = 0L,
+        val style: Int = 0
     )
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "macros").also { it.mkdirs() }
@@ -42,7 +43,7 @@ object Macros {
                 id, j.optString("name", id), wm / 1000L, j.optLong("neurons", 0L),
                 j.optBoolean("learning", true), f.length(),
                 c?.optLong("caught", 0L) ?: 0L, c?.optLong("lost", 0L) ?: 0L,
-                c?.optLong("lostOnPurpose", 0L) ?: 0L, wm
+                c?.optLong("lostOnPurpose", 0L) ?: 0L, wm, j.optInt("style", 0)
             )
         } catch (_: Throwable) {
             null
@@ -90,11 +91,54 @@ object Macros {
         put("created", System.currentTimeMillis())
     }
 
-    fun create(ctx: Context, name: String): Info? {
+    /** style: 0 = "new" presses (100 ms steps), 1 = "old" (hold / release). The brain starts pre-schooled for it. */
+    fun create(ctx: Context, name: String, style: Int = 0): Info? {
         val id = newId(ctx)
         val n = uniqueName(ctx, name)
-        file(ctx, id).writeText(blank(n).toString(), Charsets.UTF_8)
+        val j = blank(n)
+        j.put("style", style)
+        val b = Brain.pretrained(16, style)
+        j.put("brain", b.toJson())
+        j.put("neurons", b.neurons)
+        file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
         return get(ctx, id)
+    }
+
+    fun setStyle(ctx: Context, id: String, style: Int) {
+        val f = file(ctx, id)
+        if (!f.exists()) return
+        val j = JSONObject(f.readText(Charsets.UTF_8))
+        j.put("style", style)
+        f.writeText(j.toString(), Charsets.UTF_8)
+    }
+
+    /** The macro's brain; macros made without one (2.1) get a pre-schooled brain now. */
+    fun loadBrain(ctx: Context, id: String): Brain? {
+        return try {
+            val f = file(ctx, id)
+            val j = JSONObject(f.readText(Charsets.UTF_8))
+            val bj = j.optJSONObject("brain")
+            val b = (if (bj != null) Brain.fromJson(bj) else null) ?: Brain.pretrained(16, j.optInt("style", 0)).also {
+                j.put("brain", it.toJson())
+                j.put("neurons", it.neurons)
+                f.writeText(j.toString(), Charsets.UTF_8)
+            }
+            b
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun saveBrain(ctx: Context, id: String, b: Brain) {
+        try {
+            val f = file(ctx, id)
+            if (!f.exists()) return
+            val j = JSONObject(f.readText(Charsets.UTF_8))
+            j.put("brain", b.toJson())
+            j.put("neurons", b.neurons)
+            f.writeText(j.toString(), Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
     }
 
     /** Full duplicate under a new name (all data is kept). */
@@ -175,5 +219,5 @@ object Macros {
         else -> "$b Б"
     }
 
-    fun summary(i: Info): String = fmtTime(i.learnSec) + " · " + fmtSize(i.bytes) + ", нейронов — " + i.neurons
+    fun summary(i: Info): String = fmtTime(i.learnSec) + " · " + fmtSize(i.bytes) + ", нейронов — " + i.neurons + " · " + (if (i.style == 1) "старые" else "новые") + " нажатия"
 }

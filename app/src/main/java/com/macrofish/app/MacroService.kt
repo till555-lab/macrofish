@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.1.3-beta"
+        const val VERSION = "2.2-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -517,7 +517,15 @@ class MacroService : AccessibilityService() {
     fun pulseOn(): Boolean = prefs.getBoolean("pulse", true)
     fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
     fun aiMode(): Boolean = prefs.getBoolean("ai", false)
-    fun camOn(): Boolean = prefs.getBoolean("camOn", true)
+    private fun camMode(): Int = prefs.getInt("camMode", 0)
+    fun camOn(): Boolean = camMode() == 1
+    fun camTurn(): Boolean = camMode() == 2
+    /** The AI macro (file id) that plays now, or null for the plain macro. */
+    fun aiBrainId(): String? {
+        if (!aiMode()) return null
+        val id = prefs.getString("aiId", null) ?: return null
+        return if (Macros.get(this, id) != null) id else null
+    }
     fun camDotsOn(): Boolean = prefs.getBoolean("camDots", true)
     private fun sumAlways(): Boolean = prefs.getBoolean("sumAlways", false)
     fun shakeMs(): Long = prefs.getInt("shakeMs", 100).coerceIn(10, 10000).toLong()
@@ -1243,8 +1251,8 @@ class MacroService : AccessibilityService() {
             }
         })
         section("Камера и вид", "view")
-        cur.addView(btn("Следить за камерой: " + (if (camOn()) "да" else "нет"), grey) {
-            prefs.edit().putBoolean("camOn", !camOn()).apply()
+        cur.addView(btn("Камера: " + listOf("выкл", "слежение за деталями", "поворот при неудаче")[camMode().coerceIn(0, 2)] + " (сменить)", grey) {
+            prefs.edit().putInt("camMode", (camMode() + 1) % 3).apply()
             openPanel()
         })
         cur.addView(btn("Красные точки слежения: " + (if (camDotsOn()) "да" else "нет"), grey) {
@@ -1469,6 +1477,10 @@ class MacroService : AccessibilityService() {
                 text = Macros.summary(m)
                 textSize = 12f
                 setTextColor(hint)
+            })
+            card.addView(btn("Нажатия: " + (if (m.style == 1) "старые" else "новые") + " (сменить)", grey) {
+                Macros.setStyle(this, m.id, if (m.style == 1) 0 else 1)
+                openManager()
             })
             card.addView(btn("Остановить обучение: " + if (m.learning) "нет" else "да", if (m.learning) grey else green) {
                 if (m.learning) {

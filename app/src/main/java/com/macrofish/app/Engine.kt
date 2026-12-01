@@ -26,6 +26,12 @@ class Engine(private val svc: MacroService) {
     private var camX = 1.0 // scene shift in pixels per pixel of finger drag, learned
     private var camY = 1.0
     private var lastCamAt = 0L
+    private var brain: Brain? = null
+    private var brainId: String? = null
+    private var aiOld = false
+    private val aiLog = ArrayList<Brain.Step>()
+    private var attemptZone = 0
+    private var lastFxQShown = false
     private var unkN = 0
 
     fun requestReset() {
@@ -142,6 +148,9 @@ class Engine(private val svc: MacroService) {
                 return
             }
         }
+        brainId = svc.aiBrainId()
+        brain = brainId?.let { Macros.loadBrain(svc, it) }
+        aiOld = brainId?.let { Macros.get(svc, it)?.style == 1 } ?: false
         var fails = 0
         var nextAfk = now() + svc.afkMs()
         while (alive()) {
@@ -203,7 +212,14 @@ class Engine(private val svc: MacroService) {
                 }
                 if (svc.autoCast()) {
                     fails++
-                    if (fails >= 4) {
+                    if (svc.camTurn()) {
+                        // no SHAKE / minigame after the cast: maybe the water is not in view, turn the camera a bit to the right
+                        val hp = svc.holdPoint(proj.w, proj.h)
+                        svc.status("не ловится: чуть поворачиваю камеру вправо")
+                        svc.drag(hp.first, hp.second, hp.first + 70f, hp.second, 1000)
+                        nap(300)
+                    }
+                    if (fails >= (if (svc.camTurn()) 8 else 4)) {
                         svc.toast("Не вижу воды: кнопка SHAKE не появляется. Макрос остановлен.")
                         return
                     }
@@ -529,13 +545,32 @@ class Engine(private val svc: MacroService) {
                 bmp.recycle()
                 if (ok) {
                     svc.fishResult(true)
+                    learnAttempt(true)
                     return
                 }
             }
             tries++
             nap(450)
         }
-        if (alive()) svc.fishResult(false)
+        if (alive()) {
+            svc.fishResult(false)
+            learnAttempt(false)
+        }
+    }
+
+    /** The AI learns from this attempt: +10 caught / -10 lost, plus the points for where the fish was in the rod. */
+    private fun learnAttempt(caught: Boolean) {
+        val b = brain ?: return
+        val id = brainId ?: return
+        if (aiLog.isEmpty()) return
+        if (Macros.get(svc, id)?.learning != true) {
+            aiLog.clear()
+            return
+        }
+        val r = (if (caught) 10.0 else -10.0) + attemptZone
+        b.update(ArrayList(aiLog), r)
+        aiLog.clear()
+        Macros.saveBrain(svc, id, b)
     }
 
     private fun minigame(proj: FrameSource): Boolean {
@@ -580,6 +615,15 @@ class Engine(private val svc: MacroService) {
 
         var firstC = Double.NaN
         var moved = false
+        aiLog.clear()
+        attemptZone = 0
+        var zoneT = t0
+        val aiB = brain
+        val aiLearning = aiB != null && brainId?.let { Macros.get(svc, it)?.learning } == true
+        var aiX: FloatArray? = null
+        var aiP = 0.5
+        var aiLast = false
+        var lastFxQ = false
         while (alive() && !resetFlag && now() - t0 < 90_000) {
             proj.next()
             val hint = if (lastFish >= 0 && now() - lastFishT < 1500) lastFish else -1.0
@@ -620,7 +664,7 @@ class Engine(private val svc: MacroService) {
                             (bars.center - bars.half).toFloat(), (bars.center + bars.half).toFloat(),
                             bars.center.toFloat(),
                             if (bars.fishSeen) bars.fishX.toFloat() else if (lastFx >= 0) lastFx.toFloat() else Float.NaN,
-                            if (!bars.fishSeen && lastFx >= 0) 1f else 0f
+                            if (!bars.fishSeen && lastFx >= 0 && lastFxQShown) 1f else 0f
                         ), proj.h
                     )
                 }
@@ -721,27 +765,56 @@ class Engine(private val svc: MacroService) {
                 val predX = if (lastFish >= 0 && t - lastFishT < 2500)
                     (lastFish + fishV * (t - lastFishT) / 1000.0).coerceIn(trackL.toDouble(), trackR.toDouble())
                 else -1.0
-                val fx = if (seenNow) lastFish else predX
-                lastFx = fx
+                // what is shown: the mark itself, or a red "?" at the guessed place when it was hidden for 0.12 s+
+                if (seenNow) {
+                    lastFx = lastFish
+                    lastFxQ = false
+                } else if (predX >= 0 && t - lastFishT >= 120) {
+                    lastFx = predX
+                    lastFxQ = true
+                } else if (lastFish >= 0 && t - lastFishT < 120) {
+                    lastFx = lastFish
+                    lastFxQ = false
+                } else {
+                    lastFx = -1.0
+                    lastFxQ = false
+                }
+                lastFxQShown = lastFxQ
+                // what the control follows: the last seen place (as in 2.1.2)
+                val fx = if (lastFish >= 0 && t - lastFishT < 1500) lastFish else -1.0
                 val known = fx >= 0
                 val wm = 0.012 * proj.w
                 val atLeft = c - bars.half <= trackL + wm
                 val atRight = c + bars.half >= trackR - wm
                 val fishIn = fx >= 0 && Math.abs(fx - c) < bars.half * 0.95
-                val lostFish = known && !seenNow && Math.abs(fx - c) > bars.half * 1.6
-                if (usePulse && (atLeft || atRight) && fishIn) {
+                aiX = null
+                if (known && t - zoneT >= 3000) {
+                    zoneT = t
+                    val d = Math.abs(fx - c) / bars.half
+                    attemptZone += if (d < 0.1) 3 else if (d < 0.5) 2 else if (d < 1.0) 1 else -1
+                }
+                if (aiB != null && known) {
+                    // the AI macro: the net decides (hold chance), 8 numbers about the situation
+                    val tw = (trackR - trackL).toDouble()
+                    val x = FloatArray(Brain.NIN)
+                    x[0] = Brain.clamp((fx - c) / bars.half / 4.0, -1.0, 1.0).toFloat()
+                    x[1] = Brain.clamp(vel / (0.5 * proj.w), -1.0, 1.0).toFloat()
+                    x[2] = Brain.clamp(fishV / (0.5 * proj.w), -1.0, 1.0).toFloat()
+                    x[3] = ((c - bars.half - trackL) / tw).coerceIn(0.0, 1.0).toFloat()
+                    x[4] = ((trackR - (c + bars.half)) / tw).coerceIn(0.0, 1.0).toFloat()
+                    x[5] = if (seenNow) 1f else 0f
+                    x[6] = Brain.clamp(bars.half / (0.1 * proj.w), 0.0, 2.0).toFloat()
+                    x[7] = if (aiLast) 1f else 0f
+                    aiX = x
+                    aiP = aiB.forward(x)
+                    pulseF = aiP
+                    wantNow = aiP >= 0.5
+                    how = if (aiOld) "ИИ (старые нажатия)" else "ИИ"
+                } else if (usePulse && (atLeft || atRight) && fishIn) {
                     // the rod sits against a wall and the fish is inside it: no reason to press, just stay
                     pulseF = if (atRight) 1.0 else 0.0
                     wantNow = atRight
                     how = if (atRight) "у правой стенки, стою" else "у левой стенки, стою"
-                } else if (lostFish) {
-                    // the guessed place is outside the rod but no mark there: lost it, hope for the best
-                    if (t >= swapAt) {
-                        want = !want
-                        swapAt = t + rr(120, 260)
-                    }
-                    wantNow = want
-                    how = "потерял рыбу, наугад"
                 } else if (!known && usePulse) {
                     // fish is hidden (most likely inside the bar): small careful pulses around "stand still"
                     val f0 = if (calibrated()) (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7) else 0.5
@@ -792,10 +865,18 @@ class Engine(private val svc: MacroService) {
             if (pulseF >= 0.0) {
                 // 100 ms steps (shorter presses do nothing in the game): the share is spread evenly over the steps
                 if (t >= slotEnd) {
-                    acc += pulseF
-                    slotHold = acc >= 1.0
-                    if (slotHold) acc -= 1.0
-                    slotEnd = t + rr(100, 115)
+                    val ax = aiX
+                    if (ax != null) {
+                        // AI: sample the step from its hold chance while learning (it has to try things), else the likelier one
+                        slotHold = if (aiLearning) rnd.nextDouble() < aiP else aiP >= 0.5
+                        if (aiLearning && aiLog.size < 6000) aiLog.add(Brain.Step(ax, slotHold, aiP))
+                        aiLast = slotHold
+                    } else {
+                        acc += pulseF
+                        slotHold = acc >= 1.0
+                        if (slotHold) acc -= 1.0
+                    }
+                    slotEnd = t + (if (aiOld) rr(25, 35) else rr(100, 115))
                 }
                 wantNow = slotHold
                 want = wantNow
