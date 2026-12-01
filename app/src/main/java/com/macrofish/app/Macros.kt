@@ -157,7 +157,18 @@ object Macros {
         return get(ctx, id)
     }
 
+    fun tail(ctx: Context, id: String, kind: String, lines: Int): String {
+        val f = noteFile(ctx, id, kind)
+        if (!f.exists()) return "(пока пусто)"
+        return try {
+            f.readLines(Charsets.UTF_8).takeLast(lines).joinToString("\n")
+        } catch (_: Throwable) {
+            "(не удалось прочитать)"
+        }
+    }
+
     fun delete(ctx: Context, id: String) {
+        for (k in listOf("info", "errors", "attempts")) noteFile(ctx, id, k).delete()
         file(ctx, id).delete()
     }
 
@@ -188,13 +199,14 @@ object Macros {
         f.writeText(j.toString(), Charsets.UTF_8)
     }
 
-    fun noteFile(ctx: Context, id: String): File = File(dir(ctx), "info_$id.txt")
+    /** kind: "info" (thoughts), "errors" (mistakes it noticed), "attempts" (one line per attempt). */
+    fun noteFile(ctx: Context, id: String, kind: String = "info"): File = File(dir(ctx), kind + "_" + id + ".txt")
 
     /** The AI's own notes (what it saw, what it thinks); kept under ~200 KB. */
     @Synchronized
-    fun note(ctx: Context, id: String, line: String) {
+    fun note(ctx: Context, id: String, line: String, kind: String = "info") {
         try {
-            val f = noteFile(ctx, id)
+            val f = noteFile(ctx, id, kind)
             if (f.exists() && f.length() > 200_000) {
                 val t = f.readText(Charsets.UTF_8)
                 f.writeText(t.substring(t.length / 2), Charsets.UTF_8)

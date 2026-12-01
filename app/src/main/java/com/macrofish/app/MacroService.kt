@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.2-beta"
+        const val VERSION = "2.2.3-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -1198,8 +1198,8 @@ class MacroService : AccessibilityService() {
             })
         }
         if (ai) col.addView(btn("🧠 Менеджер ИИ-макро", grey) { openManager() })
-        col.addView(btn("Очистить кэш", grey) { wipeCache() })
-        section("Режимы", "modes")
+        col.addView(btn("🧹 Очистить кэш", grey) { wipeCache() })
+        section("⚙ Режимы", "modes")
         cur.addView(btn("Запись экрана: " + if (noRecord()) "нет (скриншоты)" else "да (быстро)", grey) { toggleRecord() })
         cur.addView(btn("Управление: " + if (pulseOn()) "импульсы (2.1)" else "как в 0.1.7", grey) {
             prefs.edit().putBoolean("pulse", !pulseOn()).apply()
@@ -1211,7 +1211,7 @@ class MacroService : AccessibilityService() {
             openPanel()
         })
 
-        section("Анти-АФК", "afk")
+        section("🛡 Анти-АФК", "afk")
         val afk = afkOn()
         cur.addView(btn("Анти-АФК: " + if (afk) "включён" else "выключен", grey) {
             prefs.edit().putBoolean("afk", !afk).apply()
@@ -1246,7 +1246,7 @@ class MacroService : AccessibilityService() {
         cur.addView(row)
         cur.addView(btn("Тест анти-АФК", grey) { testAfk() })
 
-        section("Заброс и пауза", "cast")
+        section("🎣 Заброс и пауза", "cast")
         // cast press length
         val cm = castMs()
         cur.addView(label("Заброс: " + String.format(Locale.US, "%.2f", cm / 1000.0) + " с", 13f, Color.parseColor("#B8C7D9")))
@@ -1293,7 +1293,7 @@ class MacroService : AccessibilityService() {
         grow.addView(stepBtn("+", "gapMs", 3000, 500, 500, 10000))
         cur.addView(grow)
 
-        section("Статистика", "stats")
+        section("📊 Статистика", "stats")
         cur.addView(btn("Сводка: " + (if (sumAll()) "за всё время" else "этот запуск") + " (сменить)", grey) {
             prefs.edit().putBoolean("sumAll", !sumAll()).apply()
             refreshSummary()
@@ -1316,7 +1316,7 @@ class MacroService : AccessibilityService() {
                 openPanel()
             }
         })
-        section("Камера и вид", "view")
+        section("🎥 Камера и вид", "view")
         cur.addView(btn("Камера: " + listOf("выкл", "слежение за деталями", "поворот при неудаче")[camMode().coerceIn(0, 2)] + " (сменить)", grey) {
             prefs.edit().putInt("camMode", (camMode() + 1) % 3).apply()
             openPanel()
@@ -1334,7 +1334,7 @@ class MacroService : AccessibilityService() {
             idleSummary()
             openPanel()
         })
-        section("Кнопки и нажатия", "btns")
+        section("👆 Кнопки и нажатия", "btns")
         cur.addView(btn("Интервал SHAKE: " + String.format(Locale.US, "%.2f", shakeMs() / 1000.0) + " с (изменить)", grey) {
             launchDialog("interval", "shakeMs")
         })
@@ -1496,25 +1496,86 @@ class MacroService : AccessibilityService() {
         }
     }
 
-    private fun exportNote(i: Macros.Info) {
-        if (!Macros.noteFile(this, i.id).exists()) {
-            say("У этого ИИ пока нет записей: сначала пусть сыграет несколько попыток.")
+    private fun exportNote(i: Macros.Info, kind: String, title: String) {
+        if (!Macros.noteFile(this, i.id, kind).exists()) {
+            say("Пока пусто: пусть ИИ сыграет несколько попыток.")
             return
         }
-        val uri = Uri.parse("content://" + ShareProvider.AUTH + "/info_" + i.id + ".txt?n=" + Uri.encode("информация_" + i.name + ".txt"))
+        val uri = Uri.parse("content://" + ShareProvider.AUTH + "/" + kind + "_" + i.id + ".txt?n=" + Uri.encode(title + "_" + i.name + ".txt"))
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "Информация ИИ " + i.name)
+            putExtra(Intent.EXTRA_SUBJECT, title + " " + i.name)
             clipData = ClipData.newRawUri("note", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         try {
             closePanel()
-            startActivity(Intent.createChooser(send, "Информация ИИ «" + i.name + "»").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            startActivity(Intent.createChooser(send, title + " «" + i.name + "»").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: Throwable) {
             say("Не удалось открыть «Поделиться».")
             openManager()
+        }
+    }
+
+    /** The "brain" page of one AI macro: its files, a short look at each and a share button. */
+    private fun openBrainPage(m: Macros.Info) {
+        mgr = true
+        closePanel()
+        val b = bubble ?: return
+        val bl = b.layoutParams as WindowManager.LayoutParams
+        val s = screen()
+        val grey = Color.parseColor("#33506E")
+        val hint = Color.parseColor("#B8C7D9")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            background = rounded(Color.parseColor("#F2102238"), 14)
+        }
+        col.addView(label("🧠 Мозг: " + m.name, 16f, Color.WHITE, true))
+        col.addView(btn("← Назад в менеджер", grey) { openManager() })
+        fun fileCard(title: String, preview: String, share: () -> Unit) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = rounded(Color.parseColor("#24405F"), 10)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(8) }
+            }
+            card.addView(TextView(this).apply {
+                text = title
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, Typeface.BOLD)
+            })
+            card.addView(TextView(this).apply {
+                text = preview
+                textSize = 10f
+                setTextColor(hint)
+            })
+            card.addView(btn("Поделиться", grey) { share() })
+            col.addView(card)
+        }
+        fileCard(
+            "Мозг (правила игры, веса)",
+            "нейронов " + m.neurons + " · попыток " + m.attempts + " · " + Macros.fmtSize(m.bytes) + " · токены всего " + m.tokens
+        ) { exportMacro(m) }
+        fileCard("Мысли (как он думает)", Macros.tail(this, m.id, "info", 4)) { exportNote(m, "info", "мысли") }
+        fileCard("Ошибки (где он ошибся)", Macros.tail(this, m.id, "errors", 6)) { exportNote(m, "errors", "ошибки") }
+        fileCard("Попытки (№;итог;токены;время;прогресс;не видно;переключений;нейронов)", Macros.tail(this, m.id, "attempts", 6)) {
+            exportNote(m, "attempts", "попытки")
+        }
+        val sv = ScrollView(this).apply { addView(col) }
+        val pw = dp(300)
+        val ph = s[1] - dp(16)
+        val p = lp(pw, ph).apply {
+            x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
+            y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
+        }
+        if (addOverlay(sv, p)) {
+            panel = sv
+            panelSv = sv
         }
     }
 
@@ -1570,7 +1631,7 @@ class MacroService : AccessibilityService() {
                 textSize = 12f
                 setTextColor(hint)
             })
-            card.addView(btn("📝 Информация ИИ (поделиться)", grey) { exportNote(m) })
+            card.addView(btn("🧠 Мозг (файлы, поделиться)", grey) { openBrainPage(m) })
             card.addView(btn("Нажатия: " + (if (m.style == 1) "старые" else "новые") + " (сменить)", grey) {
                 Macros.setStyle(this, m.id, if (m.style == 1) 0 else 1)
                 openManager()
@@ -1636,7 +1697,7 @@ class MacroService : AccessibilityService() {
             col.addView(card)
         }
         col.addView(btn("＋ Создать новый макро", green) { launchDialog("create") })
-        col.addView(btn("Импортировать макро", grey) { launchDialog("import") })
+        col.addView(btn("📥 Импортировать макро", grey) { launchDialog("import") })
         col.addView(btn("Закрыть меню", grey) { dismissPanel() })
 
         val sv = ScrollView(this).apply { addView(col) }

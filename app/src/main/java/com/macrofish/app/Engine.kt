@@ -35,6 +35,7 @@ class Engine(private val svc: MacroService) {
     private var attemptMaxProg = 0.0
     private var attemptSecs = 0.0
     private var attemptSteps = 0
+    private val mistakes = ArrayList<String>()
     private var unseenMs = 0L
     private var unseenBouts = 0
     private var halfSum = 0.0
@@ -635,6 +636,14 @@ class Engine(private val svc: MacroService) {
         if (attemptClicks > attemptSecs * 3.5) sb.append(". Думаю: слишком много переключений, нужно тыкать реже")
         if (!caught && attemptMaxProg < 0.3) sb.append(". Думаю: рыба убегала с самого начала, надо быстрее догонять")
         Macros.note(svc, id, sb.toString())
+        Macros.note(
+            svc, id, b.attempts.toString() + ";" + (if (caught) "поймал" else "нет") + ";" + Math.round(r) + ";" +
+                Math.round(attemptSecs) + ";" + Math.round(attemptMaxProg * 100) + ";" + Math.round(unseenPct) + ";" +
+                attemptClicks + ";" + b.neurons, "attempts"
+        )
+        if (mistakes.isNotEmpty()) {
+            Macros.note(svc, id, "Попытка №" + b.attempts + " (" + (if (caught) "поймал" else "не поймал") + "):\n" + mistakes.joinToString("\n"), "errors")
+        }
     }
 
     private fun minigame(proj: FrameSource): Boolean {
@@ -684,6 +693,7 @@ class Engine(private val svc: MacroService) {
         attemptClicks = 0
         attemptSteps = 0
         attemptMaxProg = 0.0
+        mistakes.clear()
         unseenMs = 0L
         unseenBouts = 0
         halfSum = 0.0
@@ -994,6 +1004,12 @@ class Engine(private val svc: MacroService) {
                             val z = if (aiD < 0.1) 3 else if (aiD < 0.5) 2 else if (aiD < 1.0) 1 else -1
                             val pen = 0.01 + 0.04 * Math.min(brain?.attempts ?: 0L, 200L) / 200.0
                             ls.r = z / 10.0 - (if (prevSwitch) pen else 0.0) - (if (prevInRod && aiD > 1.1) 0.3 else 0.0)
+                            if (prevInRod && aiD > 1.1 && mistakes.size < 12) {
+                                mistakes.add("  " + String.format(java.util.Locale.US, "%.1f", (now() - t0) / 1000.0) + " с: после шага «" +
+                                    (if (ls.a) "зажать" else "отпустить") + "» рыба вылетела из удочки (теперь " +
+                                    String.format(java.util.Locale.US, "%.1f", aiD) + " полуширин от центра, шанс зажать был " +
+                                    String.format(java.util.Locale.US, "%.2f", ls.p) + ")")
+                            }
                         }
                         val ns = Brain.Step(ax, slotHold, aiP)
                         if (aiLearning && aiLog.size < 6000) aiLog.add(ns)
