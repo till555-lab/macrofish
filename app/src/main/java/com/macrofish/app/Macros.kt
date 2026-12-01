@@ -157,6 +157,53 @@ object Macros {
         return get(ctx, id)
     }
 
+    /** Thoughts: the freshest 40 lines stay in full, older ones are folded into short summaries (10 attempts each). */
+    private fun compactInfo(f: File) {
+        val lines = f.readLines(Charsets.UTF_8)
+        if (lines.size <= 70) return
+        val old = lines.dropLast(40)
+        val keep = lines.takeLast(40)
+        val sums = ArrayList<String>(old.filter { it.startsWith("[сводка") })
+        val plain = old.filter { !it.startsWith("[сводка") }
+        val tokRe = Regex("токены (-?\\d+)")
+        var i = 0
+        while (i < plain.size) {
+            val chunk = plain.subList(i, Math.min(i + 10, plain.size))
+            var c = 0
+            var tk = 0L
+            for (l in chunk) {
+                if (l.contains(": поймал,")) c++
+                tokRe.find(l)?.let { tk += it.groupValues[1].toLong() }
+            }
+            sums.add("[сводка] " + chunk.size + " попыток: поймал " + c + ", средние токены " + (tk / chunk.size))
+            i += 10
+        }
+        val outLines = ArrayList<String>(sums.takeLast(12))
+        outLines.addAll(keep)
+        f.writeText(outLines.joinToString("\n") + "\n", Charsets.UTF_8)
+    }
+
+    /** A readable text about the brain file. */
+    fun brainText(ctx: Context, id: String): String {
+        return try {
+            val j = JSONObject(file(ctx, id).readText(Charsets.UTF_8))
+            val b = Brain.fromJson(j.getJSONObject("brain")) ?: return "(мозг не прочитан)"
+            var big = 0.0
+            var n = 0
+            for (k in 0 until Brain.MAXH) if (b.act[k]) {
+                big += Math.abs(b.w2[k])
+                n++
+            }
+            "Нейронов (включённых): " + b.neurons + " из " + Brain.MAXH + "\nПопыток обучения: " + b.attempts +
+                "\nПроигрышей подряд сейчас: " + b.streak + "\nСредние очки за попытку: " + Math.round(b.baseR) +
+                "\nСредняя «сила» выходных связей: " + String.format(java.util.Locale.US, "%.2f", if (n > 0) big / n else 0.0) +
+                "\nСтиль нажатий: " + (if (j.optInt("style", 0) == 1) "старые" else "новые") +
+                "\nОбучение: " + (if (j.optBoolean("learning", true)) "включено" else "остановлено")
+        } catch (_: Throwable) {
+            "(мозг не прочитан)"
+        }
+    }
+
     fun tail(ctx: Context, id: String, kind: String, lines: Int): String {
         val f = noteFile(ctx, id, kind)
         if (!f.exists()) return "(пока пусто)"
@@ -207,11 +254,12 @@ object Macros {
     fun note(ctx: Context, id: String, line: String, kind: String = "info") {
         try {
             val f = noteFile(ctx, id, kind)
-            if (f.exists() && f.length() > 200_000) {
-                val t = f.readText(Charsets.UTF_8)
-                f.writeText(t.substring(t.length / 2), Charsets.UTF_8)
-            }
             f.appendText(line + "\n", Charsets.UTF_8)
+            if (kind == "info") compactInfo(f)
+            else if (f.length() > (if (kind == "errors") 20_000L else 60_000L)) {
+                val t = f.readText(Charsets.UTF_8)
+                f.writeText(t.substring(t.length / 2).substringAfter('\n'), Charsets.UTF_8)
+            }
         } catch (_: Throwable) {
         }
     }

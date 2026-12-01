@@ -234,7 +234,15 @@ class MainActivity : Activity() {
                     "и откройте Fisch. Меню с рыбкой 🐟 появится поверх игры.",
                 16f
             ),
+            tv(
+                if (MacroService.instance?.isAwake() == true) "Состояние: MacroFish работает" else "Состояние: MacroFish спит (ничего не показывает и не делает)",
+                16f, true, Color.parseColor("#B8C7D9")
+            ),
             button("Запустить MacroFish", Color.parseColor("#2E7D32")) { startCapture() },
+            button("Выключить (сон)", Color.parseColor("#6D2B2B")) {
+                MacroService.instance?.sleep()
+                showReady()
+            },
             tv(
                 "Чтобы телефон не останавливал MacroFish: включите автозапуск и поставьте батарею «Без ограничений».",
                 14f, false, Color.parseColor("#B8C7D9")

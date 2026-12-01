@@ -35,6 +35,8 @@ class Engine(private val svc: MacroService) {
     private var attemptMaxProg = 0.0
     private var attemptSecs = 0.0
     private var attemptSteps = 0
+    private var stickPx = -1.0
+    private var stickPt = 0L
     private val mistakes = ArrayList<String>()
     private var unseenMs = 0L
     private var unseenBouts = 0
@@ -614,6 +616,7 @@ class Engine(private val svc: MacroService) {
             r = Math.min(-5.0, -10.0 * b.streak + prog + zone - clicks)
         }
         b.endTrial(r)
+        val trialNote = b.lastTrialNote
         b.update(ArrayList(aiLog), r)
         val stepsN = aiLog.size
         aiLog.clear()
@@ -632,6 +635,7 @@ class Engine(private val svc: MacroService) {
         sb.append(", нейронов ").append(b.neurons)
         if (halfN > 0) sb.append(", удочка ~").append(Math.round(100 * halfSum / halfN * 2)).append("% дорожки")
         if (fvN > 0) sb.append(", рыба ~").append(String.format(java.util.Locale.US, "%.2f", fvSum / fvN)).append(" дорожки/с")
+        if (trialNote.isNotEmpty()) sb.append(". Проба: ").append(trialNote)
         if (unseenPct > 25) sb.append(". Думаю: рыба часто пропадает (возможно, прячется внутри удочки), играю по догадке")
         if (attemptClicks > attemptSecs * 3.5) sb.append(". Думаю: слишком много переключений, нужно тыкать реже")
         if (!caught && attemptMaxProg < 0.3) sb.append(". Думаю: рыба убегала с самого начала, надо быстрее догонять")
@@ -742,7 +746,14 @@ class Engine(private val svc: MacroService) {
                     Vision.stickFish(it, bars0.center - bars0.half - 0.02 * proj.w, bars0.center + bars0.half + 0.02 * proj.w,
                         if (lastFish >= 0 && t - lastFishT < 1500) lastFish else bars0.center)
                 } ?: -1.0
-                if (sx >= 0) Vision.Bars(bars0.center, bars0.half, sx, true, false) else bars0
+                // trust the marker found by its line only if it is inside the track and stays put for two looks in a row
+                val inside = sx >= trackL && sx <= trackR
+                val steady = sx >= 0 && stickPx >= 0 && t - stickPt < 400 && Math.abs(sx - stickPx) < 0.012 * proj.w
+                if (sx >= 0) {
+                    stickPx = sx
+                    stickPt = t
+                }
+                if (sx >= 0 && inside && steady) Vision.Bars(bars0.center, bars0.half, sx, true, false) else bars0
             } else bars0
             if (bars != null) {
                 if (firstC.isNaN()) firstC = bars.center
@@ -933,7 +944,7 @@ class Engine(private val svc: MacroService) {
                     x[6] = Brain.clamp(bars.half / (0.1 * proj.w), 0.0, 2.0).toFloat()
                     x[7] = if (aiLast) 1f else 0f
                     aiX = x
-                    aiP = aiB.forward(x)
+                    aiP = if (aiLearning) Brain.sharpen(aiB.forward(x)) else aiB.forward(x)
                     pulseF = aiP
                     wantNow = aiP >= 0.5
                     how = if (aiOld) "ИИ (старые нажатия)" else "ИИ"

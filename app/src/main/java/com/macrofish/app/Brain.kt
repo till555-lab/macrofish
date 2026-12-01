@@ -26,6 +26,13 @@ class Brain(initHid: Int) {
 
         fun clamp(v: Double, a: Double, b: Double) = if (v < a) a else if (v > b) b else v
 
+        /** Sharper choice: where the net is sure it acts almost without chance, only in doubtful places it tries things. */
+        fun sharpen(p: Double): Double {
+            val q = clamp(p, 0.001, 0.999)
+            val z = Math.log(q / (1.0 - q)) * 2.0
+            return 1.0 / (1.0 + Math.exp(-z))
+        }
+
         /** Teacher rule used for the first lessons. style 0 = "new" (soft), 1 = "old" (hold / release). */
         fun teacher(x: FloatArray, style: Int): Double {
             val ev = x[0] * 4.0
@@ -105,6 +112,9 @@ class Brain(initHid: Int) {
     /** Attempts lost in a row (the penalty grows with it). */
     var streak = 0
     private val h = FloatArray(MAXH)
+
+    /** What the last neuron trial was and how it ended (for the thoughts file). */
+    var lastTrialNote = ""
 
     private var trialIdx = -1
     private var trialKind = 0 // 0 none, 1 neuron switched off, 2 neuron added
@@ -203,10 +213,11 @@ class Brain(initHid: Int) {
     /** Before an attempt: sometimes try the game without one neuron, or with a new one. */
     fun beginTrial(rnd: Random) {
         cancelTrial()
+        lastTrialNote = ""
         if (attempts < 3) return
         val roll = rnd.nextDouble()
         val n = activeCount()
-        if (roll < 0.22 && n > MINH) {
+        if (roll < 0.40 && n > MINH) {
             val pick = rnd.nextInt(n)
             var k = 0
             for (j in 0 until MAXH) if (act[j]) {
@@ -221,7 +232,7 @@ class Brain(initHid: Int) {
                 trialKind = 1
                 trialBase = baseR
             }
-        } else if (roll < 0.44 && n < MAXH) {
+        } else if (roll < 0.80 && n < MAXH) {
             val free = MAXH - n
             val pick = rnd.nextInt(free)
             var k = 0
@@ -248,15 +259,22 @@ class Brain(initHid: Int) {
     fun endTrial(r: Double) {
         if (trialKind == 0 || trialIdx < 0) return
         // taking a neuron away must not make it worse at all; adding one may cost a little noise
-        val notWorse = if (trialKind == 1) r >= trialBase else r >= trialBase - 0.5
+        val notWorse = if (trialKind == 1) r >= trialBase - 1.0 else r >= trialBase - 1.5
         val j = trialIdx
+        val pts = " (очки " + Math.round(r) + ", обычно " + Math.round(trialBase) + ")"
         if (trialKind == 1) {
-            if (!notWorse) act[j] = true // it was needed: put it back
-            else {
+            if (!notWorse) {
+                act[j] = true // it was needed: put it back
+                lastTrialNote = "выключил нейрон №" + j + ", стало хуже, вернул" + pts
+            } else {
                 w2[j] = 0f
+                lastTrialNote = "выключил нейрон №" + j + ", не хуже, оставил выключенным" + pts
             }
         } else if (trialKind == 2) {
-            if (!notWorse) act[j] = false
+            if (!notWorse) {
+                act[j] = false
+                lastTrialNote = "добавил нейрон №" + j + ", стало хуже, убрал" + pts
+            } else lastTrialNote = "добавил нейрон №" + j + ", не хуже, оставил" + pts
         }
         trialKind = 0
         trialIdx = -1

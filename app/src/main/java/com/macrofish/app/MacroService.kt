@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.3-beta"
+        const val VERSION = "2.2.4-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -64,7 +64,7 @@ class MacroService : AccessibilityService() {
 
     /** After "Выйти": no button comes back until the app is opened again. */
     @Volatile
-    private var exited = false
+    private var exited = true // asleep until he presses "Запустить" in the app
 
     private var bubble: View? = null
     private var panel: View? = null
@@ -1518,6 +1518,39 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    private fun openReader(m: Macros.Info, title: String, text: String) {
+        mgr = true
+        closePanel()
+        val b = bubble ?: return
+        val bl = b.layoutParams as WindowManager.LayoutParams
+        val s = screen()
+        val grey = Color.parseColor("#33506E")
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(12))
+            background = rounded(Color.parseColor("#F2102238"), 14)
+        }
+        col.addView(label(title, 15f, Color.WHITE, true))
+        col.addView(btn("← Назад к файлам", grey) { openBrainPage(m) })
+        col.addView(TextView(this).apply {
+            this.text = text
+            textSize = 10f
+            setTextColor(Color.WHITE)
+            setTextIsSelectable(false)
+        })
+        val sv = ScrollView(this).apply { addView(col) }
+        val pw = dp(320)
+        val ph = s[1] - dp(16)
+        val p = lp(pw, ph).apply {
+            x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
+            y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
+        }
+        if (addOverlay(sv, p)) {
+            panel = sv
+            panelSv = sv
+        }
+    }
+
     /** The "brain" page of one AI macro: its files, a short look at each and a share button. */
     private fun openBrainPage(m: Macros.Info) {
         mgr = true
@@ -1534,7 +1567,7 @@ class MacroService : AccessibilityService() {
         }
         col.addView(label("🧠 Мозг: " + m.name, 16f, Color.WHITE, true))
         col.addView(btn("← Назад в менеджер", grey) { openManager() })
-        fun fileCard(title: String, preview: String, share: () -> Unit) {
+        fun fileCard(title: String, preview: String, readText: () -> String, share: () -> Unit) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -1552,20 +1585,45 @@ class MacroService : AccessibilityService() {
             card.addView(TextView(this).apply {
                 text = preview
                 textSize = 10f
+                maxLines = 2
                 setTextColor(hint)
             })
-            card.addView(btn("Поделиться", grey) { share() })
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6) }
+            }
+            fun half(t: String, click: () -> Unit) = TextView(this).apply {
+                text = t
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
+                background = rounded(grey, 10)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+                setOnClickListener { click() }
+            }
+            row.addView(half("Читать") { openReader(m, title, readText()) })
+            row.addView(half("Поделиться") { share() })
+            card.addView(row)
             col.addView(card)
         }
         fileCard(
             "Мозг (правила игры, веса)",
-            "нейронов " + m.neurons + " · попыток " + m.attempts + " · " + Macros.fmtSize(m.bytes) + " · токены всего " + m.tokens
+            "нейронов " + m.neurons + " · попыток " + m.attempts + " · " + Macros.fmtSize(m.bytes) + " · токены всего " + m.tokens,
+            { Macros.brainText(this, m.id) }
         ) { exportMacro(m) }
-        fileCard("Мысли (как он думает)", Macros.tail(this, m.id, "info", 4)) { exportNote(m, "info", "мысли") }
-        fileCard("Ошибки (где он ошибся)", Macros.tail(this, m.id, "errors", 6)) { exportNote(m, "errors", "ошибки") }
-        fileCard("Попытки (№;итог;токены;время;прогресс;не видно;переключений;нейронов)", Macros.tail(this, m.id, "attempts", 6)) {
-            exportNote(m, "attempts", "попытки")
+        fileCard("Мысли (как он думает)", Macros.tail(this, m.id, "info", 2), { Macros.tail(this, m.id, "info", 80) }) {
+            exportNote(m, "info", "мысли")
         }
+        fileCard("Ошибки (где он ошибся)", Macros.tail(this, m.id, "errors", 2), { Macros.tail(this, m.id, "errors", 80) }) {
+            exportNote(m, "errors", "ошибки")
+        }
+        fileCard(
+            "Попытки (№;итог;токены;время;прогресс;не видно;переключений;нейронов)",
+            Macros.tail(this, m.id, "attempts", 2), { Macros.tail(this, m.id, "attempts", 120) }
+        ) { exportNote(m, "attempts", "попытки") }
         val sv = ScrollView(this).apply { addView(col) }
         val pw = dp(300)
         val ph = s[1] - dp(16)
@@ -1833,6 +1891,18 @@ class MacroService : AccessibilityService() {
         catcher = null
         holdMark = null
         editMode = false
+    }
+
+    fun isAwake(): Boolean = !exited
+
+    /** Sleep mode: nothing on the screen, the macro does nothing (also in Roblox) until "Запустить" is pressed again. */
+    fun sleep() {
+        exited = true
+        engine.stop()
+        main.post { removeAll() }
+        stopService(Intent(this, ProjectionService::class.java))
+        robloxFg = false
+        say("MacroFish спит. Чтобы разбудить, нажмите «Запустить» в приложении.")
     }
 
     private fun exitAll() {
