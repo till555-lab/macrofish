@@ -21,7 +21,8 @@ object Macros {
         val workMs: Long = 0L,
         val style: Int = 0,
         val attempts: Long = 0L,
-        val bigOk: Boolean = false
+        val bigOk: Boolean = false,
+        val tokens: Long = 0L
     )
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "macros").also { it.mkdirs() }
@@ -46,7 +47,7 @@ object Macros {
                 j.optBoolean("learning", true), f.length(),
                 c?.optLong("caught", 0L) ?: 0L, c?.optLong("lost", 0L) ?: 0L,
                 c?.optLong("lostOnPurpose", 0L) ?: 0L, wm, j.optInt("style", 0),
-                j.optJSONObject("brain")?.optLong("attempts", 0L) ?: 0L, j.optBoolean("bigOk", false)
+                j.optJSONObject("brain")?.optLong("attempts", 0L) ?: 0L, j.optBoolean("bigOk", false), j.optLong("tokens", 0L)
             )
         } catch (_: Throwable) {
             null
@@ -177,6 +178,31 @@ object Macros {
     }
 
     const val BIG = 100L * 1024L * 1024L
+
+    @Synchronized
+    fun addTokens(ctx: Context, id: String, t: Long) {
+        val f = file(ctx, id)
+        if (!f.exists()) return
+        val j = JSONObject(f.readText(Charsets.UTF_8))
+        j.put("tokens", j.optLong("tokens", 0L) + t)
+        f.writeText(j.toString(), Charsets.UTF_8)
+    }
+
+    fun noteFile(ctx: Context, id: String): File = File(dir(ctx), "info_$id.txt")
+
+    /** The AI's own notes (what it saw, what it thinks); kept under ~200 KB. */
+    @Synchronized
+    fun note(ctx: Context, id: String, line: String) {
+        try {
+            val f = noteFile(ctx, id)
+            if (f.exists() && f.length() > 200_000) {
+                val t = f.readText(Charsets.UTF_8)
+                f.writeText(t.substring(t.length / 2), Charsets.UTF_8)
+            }
+            f.appendText(line + "\n", Charsets.UTF_8)
+        } catch (_: Throwable) {
+        }
+    }
 
     fun setLearningOff(ctx: Context, id: String) {
         val f = file(ctx, id)

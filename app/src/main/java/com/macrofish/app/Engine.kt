@@ -34,6 +34,13 @@ class Engine(private val svc: MacroService) {
     private var attemptClicks = 0
     private var attemptMaxProg = 0.0
     private var attemptSecs = 0.0
+    private var attemptSteps = 0
+    private var unseenMs = 0L
+    private var unseenBouts = 0
+    private var halfSum = 0.0
+    private var halfN = 0
+    private var fvSum = 0.0
+    private var fvN = 0
     private var lastFxQShown = false
     private var unkN = 0
 
@@ -431,6 +438,8 @@ class Engine(private val svc: MacroService) {
      * far from it with a long hold / release. Speeds are measured by itself. If the bar cannot be seen,
      * it presses at random for a while.
      */
+    private fun seenNowFlag(lastFish: Double, lastFishT: Long, t: Long): Boolean = lastFish >= 0 && t - lastFishT < 200
+
     private fun doReset(proj: FrameSource) {
         svc.status("сброс: смотрю, что на экране")
         svc.releaseHold()
@@ -605,8 +614,27 @@ class Engine(private val svc: MacroService) {
         }
         b.endTrial(r)
         b.update(ArrayList(aiLog), r)
+        val stepsN = aiLog.size
         aiLog.clear()
         Macros.saveBrain(svc, id, b)
+        Macros.addTokens(svc, id, Math.round(r))
+        svc.aiLast(r)
+        val tot = Math.max(1.0, attemptSecs)
+        val unseenPct = 100.0 * (unseenMs / 1000.0) / tot
+        val sb = StringBuilder()
+        sb.append(java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.US).format(java.util.Date()))
+        sb.append(" попытка №").append(b.attempts).append(": ").append(if (caught) "поймал" else "не поймал")
+        sb.append(", токены ").append(Math.round(r)).append(", время ").append(Math.round(attemptSecs)).append(" с")
+        sb.append(", шагов ").append(stepsN).append(", переключений ").append(attemptClicks)
+        sb.append(", прогресс ").append(Math.round(attemptMaxProg * 100)).append("%")
+        sb.append(", рыбы не видно ").append(Math.round(unseenPct)).append("% времени (").append(unseenBouts).append(" раз)")
+        sb.append(", нейронов ").append(b.neurons)
+        if (halfN > 0) sb.append(", удочка ~").append(Math.round(100 * halfSum / halfN * 2)).append("% дорожки")
+        if (fvN > 0) sb.append(", рыба ~").append(String.format(java.util.Locale.US, "%.2f", fvSum / fvN)).append(" дорожки/с")
+        if (unseenPct > 25) sb.append(". Думаю: рыба часто пропадает (возможно, прячется внутри удочки), играю по догадке")
+        if (attemptClicks > attemptSecs * 3.5) sb.append(". Думаю: слишком много переключений, нужно тыкать реже")
+        if (!caught && attemptMaxProg < 0.3) sb.append(". Думаю: рыба убегала с самого начала, надо быстрее догонять")
+        Macros.note(svc, id, sb.toString())
     }
 
     private fun minigame(proj: FrameSource): Boolean {
@@ -654,7 +682,21 @@ class Engine(private val svc: MacroService) {
         aiLog.clear()
         attemptZone = 0
         attemptClicks = 0
+        attemptSteps = 0
         attemptMaxProg = 0.0
+        unseenMs = 0L
+        unseenBouts = 0
+        halfSum = 0.0
+        halfN = 0
+        fvSum = 0.0
+        fvN = 0
+        var aiD = 1.0
+        var lastStep: Brain.Step? = null
+        var prevSwitch = false
+        var prevInRod = false
+        var liveT = t0
+        var unseenFlag = false
+        var prevT = t0
         var zoneT = t0
         val aiB = brain
         val aiLearning = aiB != null && brainId?.let { Macros.get(svc, it)?.learning } == true
@@ -684,7 +726,14 @@ class Engine(private val svc: MacroService) {
             }
             inactiveSince = 0L
             played = true
-            val bars = obs.bars
+            val bars0 = obs.bars
+            val bars = if (bars0 != null && !bars0.fishSeen) {
+                val sx = proj.withFrame {
+                    Vision.stickFish(it, bars0.center - bars0.half - 0.02 * proj.w, bars0.center + bars0.half + 0.02 * proj.w,
+                        if (lastFish >= 0 && t - lastFishT < 1500) lastFish else bars0.center)
+                } ?: -1.0
+                if (sx >= 0) Vision.Bars(bars0.center, bars0.half, sx, true, false) else bars0
+            } else bars0
             if (bars != null) {
                 if (firstC.isNaN()) firstC = bars.center
                 if (Math.abs(bars.center - firstC) > 0.012 * proj.w) moved = true
@@ -831,12 +880,37 @@ class Engine(private val svc: MacroService) {
                 val atRight = c + bars.half >= trackR - wm
                 val fishIn = fx >= 0 && Math.abs(fx - c) < bars.half * 0.95
                 aiX = null
+                run {
+                    val dtm = t - prevT
+                    prevT = t
+                    halfSum += bars.half / (trackR - trackL).toDouble()
+                    halfN++
+                    if (fx >= 0 && Math.abs(fishV) > 0) {
+                        fvSum += Math.abs(fishV) / (trackR - trackL).toDouble()
+                        fvN++
+                    }
+                    if (!seenNowFlag(lastFish, lastFishT, t)) {
+                        unseenMs += dtm.coerceIn(0L, 200L)
+                        if (!unseenFlag) {
+                            unseenFlag = true
+                            unseenBouts++
+                        }
+                    } else unseenFlag = false
+                    if (svc.zonesOn() && aiB != null) svc.zones(c.toFloat(), bars.half.toFloat(), trackL, trackR, proj.h * 0.835f)
+                    if (aiB != null && t - liveT >= 500) {
+                        liveT = t
+                        val live = attemptZone.toDouble().coerceIn(-6.0, 6.0) + attemptMaxProg.coerceIn(0.0, 1.0) * 6.0 -
+                            Math.min(8.0, attemptClicks * 0.15)
+                        svc.aiLive(live)
+                    }
+                }
                 if (known && t - zoneT >= 3000) {
                     zoneT = t
                     val d = Math.abs(fx - c) / bars.half
                     attemptZone += if (d < 0.1) 3 else if (d < 0.5) 2 else if (d < 1.0) 1 else -1
                 }
                 if (aiB != null && known) {
+                    aiD = Math.abs(fx - c) / bars.half
                     // the AI macro: the net decides (hold chance), 8 numbers about the situation
                     val tw = (trackR - trackL).toDouble()
                     val x = FloatArray(Brain.NIN)
@@ -912,7 +986,21 @@ class Engine(private val svc: MacroService) {
                     if (ax != null) {
                         // AI: sample the step from its hold chance while learning (it has to try things), else the likelier one
                         slotHold = if (aiLearning) rnd.nextDouble() < aiP else aiP >= 0.5
-                        if (aiLearning && aiLog.size < 6000) aiLog.add(Brain.Step(ax, slotHold, aiP))
+                        // judge the previous step by what came after it: fish near the rod's centre is good, a useless
+                        // switch costs a little (only a tenth of the full price at the start), a fish that just
+                        // slipped out of the rod is that step's mistake
+                        val ls = lastStep
+                        if (ls != null) {
+                            val z = if (aiD < 0.1) 3 else if (aiD < 0.5) 2 else if (aiD < 1.0) 1 else -1
+                            val pen = 0.01 + 0.04 * Math.min(brain?.attempts ?: 0L, 200L) / 200.0
+                            ls.r = z / 10.0 - (if (prevSwitch) pen else 0.0) - (if (prevInRod && aiD > 1.1) 0.3 else 0.0)
+                        }
+                        val ns = Brain.Step(ax, slotHold, aiP)
+                        if (aiLearning && aiLog.size < 6000) aiLog.add(ns)
+                        lastStep = ns
+                        prevSwitch = slotHold != aiLast
+                        prevInRod = aiD < 1.0
+                        attemptSteps++
                         if (slotHold != aiLast) attemptClicks++
                         aiLast = slotHold
                     } else {

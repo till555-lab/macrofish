@@ -81,6 +81,35 @@ object Vision {
      */
     fun miniActive(f: Frame): Boolean = progressFrame(f) || trackStrip(f)
 
+    /**
+     * The fish marker is a thin line that sticks out above and below the track, so it can be found even when it sits
+     * inside the white rod (where it is almost invisible). Looks between xa and xb; near = where the fish should be.
+     */
+    fun stickFish(f: Frame, xa: Double, xb: Double, near: Double): Double {
+        val ya = (0.806 * f.h).toInt()
+        val yb = (0.862 * f.h).toInt()
+        val bg = (0.007 * f.w).toInt().coerceAtLeast(6)
+        var best = -1.0
+        var bestD = Double.MAX_VALUE
+        var x = Math.max(xa.toInt(), bg + 1)
+        val end = Math.min(xb.toInt(), f.w - bg - 2)
+        while (x < end) {
+            val a = minOf(pdiff(f, x, ya, x - bg, ya), pdiff(f, x, ya, x + bg, ya))
+            if (a > 110) {
+                val b = minOf(pdiff(f, x, yb, x - bg, yb), pdiff(f, x, yb, x + bg, yb))
+                if (b > 110) {
+                    val d = if (near >= 0) Math.abs(x - near) else 0.0
+                    if (d < bestD) {
+                        bestD = d
+                        best = x.toDouble()
+                    }
+                }
+            }
+            x += 3
+        }
+        return best
+    }
+
     /** How full the progress bar under the main bar is (0..1), counted from its left end; -1 if it is not readable. */
     fun progressFill(f: Frame): Double {
         val xa = (0.405 * f.w).toInt()

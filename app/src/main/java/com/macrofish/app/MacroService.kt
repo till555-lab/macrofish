@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.1-beta"
+        const val VERSION = "2.2.2-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -632,6 +632,45 @@ class MacroService : AccessibilityService() {
     // ---- macro on/off ----
     // ---- camera dots, reset button ----
     private var dotsView: DotsView? = null
+    private var zonesView: ZonesView? = null
+    @Volatile
+    private var tokLive = 0.0
+    @Volatile
+    private var tokLast = 0.0
+
+    fun zonesOn(): Boolean = prefs.getBoolean("zones", false)
+    fun aiLive(v: Double) {
+        tokLive = v
+    }
+
+    /** An attempt of the AI is over with r tokens. */
+    fun aiLast(v: Double) {
+        tokLast = v
+        tokLive = 0.0
+    }
+
+    /** The point zones the AI is judged by, drawn on the rod (for the player to look at). */
+    fun zones(c: Float, half: Float, l: Float, r: Float, y: Float) {
+        main.post {
+            if (!zonesOn() || !engine.running) {
+                removeView(zonesView)
+                zonesView = null
+                return@post
+            }
+            val v = zonesView
+            if (v != null) {
+                v.set(c, half, l, r, y)
+                v.invalidate()
+            } else {
+                val z = ZonesView(this)
+                z.set(c, half, l, r, y)
+                val lpp = lp(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, false)
+                lpp.x = 0
+                lpp.y = 0
+                if (addOverlay(z, lpp)) zonesView = z
+            }
+        }
+    }
     private var resetBtn: View? = null
 
     /** The engine pressed PULL! just now (harpoon time counts only then). */
@@ -744,6 +783,8 @@ class MacroService : AccessibilityService() {
         resetBtn = null
         removeView(dotsView)
         dotsView = null
+        removeView(zonesView)
+        zonesView = null
         idleSummary()
     }
 
@@ -801,6 +842,7 @@ class MacroService : AccessibilityService() {
         val ms = if (all) baseMs + pendMs else runMs
         val ai = statAi?.let { Macros.get(this, it) }
         val sb = StringBuilder()
+        sb.append("Панель MacroFish\n")
         if (ai != null) sb.append("ИИ: ").append(ai.name).append('\n')
         sb.append(if (all) "за всё время" else "этот запуск").append("\n")
         sb.append("Поймано: ").append(c).append('\n')
@@ -811,6 +853,10 @@ class MacroService : AccessibilityService() {
         if (ai != null) {
             sb.append("\nВес: ").append(Macros.fmtSize(ai.bytes))
             sb.append("\nНейронов: ").append(ai.neurons)
+            sb.append("\nПопыток: ").append(ai.attempts)
+            sb.append("\nТокены всего: ").append(ai.tokens)
+            sb.append("\nТокены попытка: ").append(Math.round(tokLive))
+            sb.append("\nТокены прошлая: ").append(Math.round(tokLast))
         }
         return sb.toString()
     }
@@ -1275,6 +1321,10 @@ class MacroService : AccessibilityService() {
             prefs.edit().putInt("camMode", (camMode() + 1) % 3).apply()
             openPanel()
         })
+        cur.addView(btn("Зоны очков ИИ на удочке: " + (if (zonesOn()) "да" else "нет"), grey) {
+            prefs.edit().putBoolean("zones", !zonesOn()).apply()
+            openPanel()
+        })
         cur.addView(btn("Красные точки слежения: " + (if (camDotsOn()) "да" else "нет"), grey) {
             prefs.edit().putBoolean("camDots", !camDotsOn()).apply()
             openPanel()
@@ -1446,6 +1496,28 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    private fun exportNote(i: Macros.Info) {
+        if (!Macros.noteFile(this, i.id).exists()) {
+            say("У этого ИИ пока нет записей: сначала пусть сыграет несколько попыток.")
+            return
+        }
+        val uri = Uri.parse("content://" + ShareProvider.AUTH + "/info_" + i.id + ".txt?n=" + Uri.encode("информация_" + i.name + ".txt"))
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "Информация ИИ " + i.name)
+            clipData = ClipData.newRawUri("note", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            closePanel()
+            startActivity(Intent.createChooser(send, "Информация ИИ «" + i.name + "»").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            say("Не удалось открыть «Поделиться».")
+            openManager()
+        }
+    }
+
     private fun openManager() {
         if (confirmView != null) return
         mgr = true
@@ -1498,6 +1570,7 @@ class MacroService : AccessibilityService() {
                 textSize = 12f
                 setTextColor(hint)
             })
+            card.addView(btn("📝 Информация ИИ (поделиться)", grey) { exportNote(m) })
             card.addView(btn("Нажатия: " + (if (m.style == 1) "старые" else "новые") + " (сменить)", grey) {
                 Macros.setStyle(this, m.id, if (m.style == 1) 0 else 1)
                 openManager()
@@ -1682,6 +1755,8 @@ class MacroService : AccessibilityService() {
         sumView = null
         removeView(dotsView)
         dotsView = null
+        removeView(zonesView)
+        zonesView = null
         removeView(resetBtn)
         resetBtn = null
         removeView(bubble)
@@ -1741,5 +1816,38 @@ class DotsView(ctx: Context) : View(ctx) {
             c.drawCircle(pts[i], pts[i + 1], r, if (good) paint else grey)
             i += 2
         }
+    }
+}
+
+/** Bands over the rod: centre 10 % = 3 tokens, up to half = 2, up to the edge = 1, outside = -1. */
+class ZonesView(ctx: Context) : View(ctx) {
+    private var c = 0f
+    private var half = 0f
+    private var l = 0f
+    private var r = 0f
+    private var y = 0f
+    private val p = Paint().apply { isAntiAlias = false }
+
+    fun set(c: Float, half: Float, l: Float, r: Float, y: Float) {
+        this.c = c
+        this.half = half
+        this.l = l
+        this.r = r
+        this.y = y
+    }
+
+    override fun onDraw(cv: Canvas) {
+        if (half <= 0f) return
+        val top = y + 40f
+        val bot = top + 14f
+        p.color = Color.parseColor("#88E53935")
+        cv.drawRect(l, top, c - half, bot, p)
+        cv.drawRect(c + half, top, r, bot, p)
+        p.color = Color.parseColor("#88FDD835")
+        cv.drawRect(c - half, top, c + half, bot, p)
+        p.color = Color.parseColor("#8866BB6A")
+        cv.drawRect(c - half * 0.5f, top, c + half * 0.5f, bot, p)
+        p.color = Color.parseColor("#CC00C853")
+        cv.drawRect(c - half * 0.1f, top, c + half * 0.1f, bot, p)
     }
 }

@@ -12,12 +12,17 @@ import java.util.Random
  */
 class Brain(initHid: Int) {
 
-    class Step(val x: FloatArray, val a: Boolean, val p: Double)
+    class Step(val x: FloatArray, val a: Boolean, val p: Double) {
+        /** How well the following moment went (fish in the rod, no useless clicks, no mistake). */
+        var r = 0.0
+    }
 
     companion object {
         const val NIN = 8
         const val MAXH = 64
         const val MINH = 8
+        var lrScale = 2.0f
+        var gamma = 0.8
 
         fun clamp(v: Double, a: Double, b: Double) = if (v < a) a else if (v > b) b else v
 
@@ -74,6 +79,8 @@ class Brain(initHid: Int) {
                     val hid = j.optInt("hidden", n)
                     for (i in 0 until Math.min(hid, MAXH)) b.act[i] = true
                 }
+                b.baseG = j.optDouble("baseG", 0.0)
+                b.varG = j.optDouble("varG", 0.04)
                 b.baseR = j.optDouble("baseR", 0.0)
                 b.varR = j.optDouble("varR", 25.0)
                 b.attempts = j.optLong("attempts", 0L)
@@ -92,6 +99,8 @@ class Brain(initHid: Int) {
     val act = BooleanArray(MAXH)
     var baseR = 0.0
     var varR = 25.0
+    var baseG = 0.0
+    var varG = 0.04
     var attempts = 0L
     /** Attempts lost in a row (the penalty grows with it). */
     var streak = 0
@@ -155,13 +164,34 @@ class Brain(initHid: Int) {
     fun update(steps: List<Step>, r: Double) {
         if (steps.isEmpty()) return
         if (attempts == 0L) baseR = r
-        val adv = clamp((r - baseR) / Math.max(4.0, Math.sqrt(varR)), -3.0, 3.0)
         varR = 0.9 * varR + 0.1 * (r - baseR) * (r - baseR)
         baseR = 0.9 * baseR + 0.1 * r
         attempts++
-        val k = adv * 40.0 / steps.size
-        if (Math.abs(k) < 1e-9) return
-        for (s in steps) grad(s.x, ((if (s.a) 1.0 else 0.0) - s.p) * k, 0.01f)
+        // every step is judged by what followed it (about 2 s ahead), so a lost attempt still teaches:
+        // the steps where the fish stayed in the rod are kept, the steps that let it escape are not.
+        // The result (caught / lost) is only a small extra at the very end.
+        val n = steps.size
+        val g = DoubleArray(n)
+        var run = clamp(r / 10.0, -2.0, 2.0) * 0.3
+        for (t in n - 1 downTo 0) {
+            run = steps[t].r + gamma * run
+            g[t] = run
+        }
+        var mean = 0.0
+        for (v in g) mean += v
+        mean /= n
+        if (attempts == 1L) baseG = mean
+        baseG = 0.95 * baseG + 0.05 * mean
+        var sq = 0.0
+        for (v in g) sq += (v - baseG) * (v - baseG)
+        varG = 0.9 * varG + 0.1 * (sq / n)
+        val sd = Math.max(0.3, Math.sqrt(varG))
+        for (t in 0 until n) {
+            val adv = clamp((g[t] - baseG) / sd, -3.0, 3.0)
+            val k = adv * 40.0 / n
+            if (Math.abs(k) < 1e-9) continue
+            grad(steps[t].x, ((if (steps[t].a) 1.0 else 0.0) - steps[t].p) * k, 0.01f * lrScale)
+        }
     }
 
     private fun activeCount(): Int {
@@ -250,6 +280,8 @@ class Brain(initHid: Int) {
         val sb = StringBuilder()
         for (j2 in 0 until MAXH) sb.append(if (act[j2]) '1' else '0')
         j.put("act", sb.toString())
+        j.put("baseG", baseG)
+        j.put("varG", varG)
         j.put("baseR", baseR)
         j.put("varR", varR)
         j.put("attempts", attempts)
