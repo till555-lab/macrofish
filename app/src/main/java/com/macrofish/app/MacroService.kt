@@ -3,6 +3,9 @@ package com.macrofish.app
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.ClipData
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.content.Intent
 import android.net.Uri
 import android.content.SharedPreferences
@@ -44,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.1.1-beta"
+        const val VERSION = "2.1.2-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -113,6 +116,7 @@ class MacroService : AccessibilityService() {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = getSharedPreferences("mf", MODE_PRIVATE)
         startWatcher()
+        main.postDelayed({ idleSummary() }, 600)
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
@@ -404,6 +408,41 @@ class MacroService : AccessibilityService() {
     }
 
     /** Real hold: ONE long press that stays down until [holdUp]. */
+    /** A slow one-finger drag (turns the game camera a little). Blocks until the gesture ends. */
+    fun drag(x1: Float, y1: Float, x2: Float, y2: Float, dur: Long): Boolean {
+        if (holdOn) {
+            releaseHold()
+            try {
+                Thread.sleep(60)
+            } catch (_: InterruptedException) {
+            }
+        }
+        val latch = CountDownLatch(1)
+        var ok = false
+        main.post {
+            val p = Path().apply {
+                moveTo(clampX(x1), clampY(y1))
+                lineTo(clampX(x2), clampY(y2))
+            }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, dur.coerceAtLeast(1)))
+                .build()
+            val sent = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    ok = true
+                    latch.countDown()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    latch.countDown()
+                }
+            }, null)
+            if (!sent) latch.countDown()
+        }
+        latch.await(dur + 2000, TimeUnit.MILLISECONDS)
+        return ok
+    }
+
     fun holdDown(x: Float, y: Float) {
         main.post {
             hx = clampX(x)
@@ -477,6 +516,9 @@ class MacroService : AccessibilityService() {
     fun pulseOn(): Boolean = prefs.getBoolean("pulse", true)
     fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
     fun aiMode(): Boolean = prefs.getBoolean("ai", false)
+    fun camOn(): Boolean = prefs.getBoolean("camOn", true)
+    private fun camDotsOn(): Boolean = prefs.getBoolean("camDots", true)
+    private fun sumAlways(): Boolean = prefs.getBoolean("sumAlways", false)
     fun shakeMs(): Long = prefs.getInt("shakeMs", 100).coerceIn(10, 10000).toLong()
     fun pullMs(): Long = prefs.getInt("pullMs", 50).coerceIn(10, 10000).toLong()
     private fun activeMacro(): Macros.Info? = prefs.getString("aiId", null)?.let { Macros.get(this, it) }
@@ -569,6 +611,67 @@ class MacroService : AccessibilityService() {
     }
 
     // ---- macro on/off ----
+    // ---- camera dots, reset button ----
+    private var dotsView: DotsView? = null
+    private var resetBtn: View? = null
+
+    fun camDots(p: FloatArray?) {
+        main.post {
+            if (p == null || !camDotsOn() || !engine.running) {
+                removeView(dotsView)
+                dotsView = null
+                return@post
+            }
+            val v = dotsView
+            if (v != null) {
+                v.pts = p
+                v.invalidate()
+            } else {
+                val d = DotsView(this)
+                d.pts = p
+                val lpp = lp(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, false)
+                lpp.x = 0
+                lpp.y = 0
+                if (addOverlay(d, lpp)) dotsView = d
+            }
+        }
+    }
+
+    private fun showResetBtn() {
+        removeView(resetBtn)
+        resetBtn = null
+        val sz = dp(54)
+        val t = TextView(this).apply {
+            text = "⟳"
+            textSize = 26f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(Color.parseColor("#CC8E2B2B"), 27)
+            setOnClickListener {
+                engine.requestReset()
+                say("Сброс: смотрю заново, что на экране")
+            }
+        }
+        val s = screen()
+        val p = lp(sz, sz).apply {
+            x = (0.93f * s[0] - sz / 2).toInt()
+            y = (0.685f * s[1] - sz / 2).toInt()
+        }
+        if (addOverlay(t, p)) resetBtn = t
+    }
+
+    private fun wipeCache() {
+        var n = 0
+        try {
+            cacheDir.walkBottomUp().forEach { f ->
+                if (f != cacheDir && f.delete()) n++
+            }
+        } catch (_: Throwable) {
+        }
+        engine.clearLearn()
+        say("Кэш очищен (файлов: " + n + "). Макро забыл калибровку скорости полосы и точки камеры. ИИ-макро не тронуты.")
+    }
+
     // ---- statistics: this run / all time, summary at the top of the screen ----
     private val sp by lazy { getSharedPreferences("mfstats", MODE_PRIVATE) }
     private fun sumAll(): Boolean = prefs.getBoolean("sumAll", false)
@@ -591,22 +694,10 @@ class MacroService : AccessibilityService() {
         runStart = System.currentTimeMillis()
         lastTick = runStart
         pendMs = 0L
-        statAi = if (aiMode()) prefs.getString("aiId", null) else null
-        val ai = statAi?.let { Macros.get(this, it) }
-        if (ai != null) {
-            baseC = ai.caught
-            baseL = ai.lost
-            baseP = ai.purpose
-            baseMs = ai.workMs
-        } else {
-            statAi = null
-            baseC = sp.getLong("c", 0L)
-            baseL = sp.getLong("l", 0L)
-            baseP = sp.getLong("p", 0L)
-            baseMs = sp.getLong("ms", 0L)
-        }
+        loadBase()
         statsOn = true
         showSummary()
+        showResetBtn()
         main.postDelayed(ticker, 1000)
     }
 
@@ -617,6 +708,11 @@ class MacroService : AccessibilityService() {
         flushStats(0, 0, 0)
         removeView(sumView)
         sumView = null
+        removeView(resetBtn)
+        resetBtn = null
+        removeView(dotsView)
+        dotsView = null
+        idleSummary()
     }
 
     private fun flushStats(c: Int, l: Int, p: Int) {
@@ -648,17 +744,55 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    private fun loadBase() {
+        statAi = if (aiMode()) prefs.getString("aiId", null) else null
+        val ai = statAi?.let { Macros.get(this, it) }
+        if (ai != null) {
+            baseC = ai.caught
+            baseL = ai.lost
+            baseP = ai.purpose
+            baseMs = ai.workMs
+        } else {
+            statAi = null
+            baseC = sp.getLong("c", 0L)
+            baseL = sp.getLong("l", 0L)
+            baseP = sp.getLong("p", 0L)
+            baseMs = sp.getLong("ms", 0L)
+        }
+    }
+
     private fun summaryText(): String {
-        val all = sumAll()
+        val all = sumAll() || !statsOn
         val c = if (all) baseC else runC.toLong()
         val l = if (all) baseL else runL.toLong()
         val p = if (all) baseP else runP.toLong()
         val ms = if (all) baseMs + pendMs else System.currentTimeMillis() - runStart
         val ai = statAi?.let { Macros.get(this, it) }
-        val head = (if (ai != null) "ИИ: " + ai.name + " · " else "") + (if (all) "за всё время" else "этот запуск") + " (нажми: переключить)"
-        var line2 = "Время: " + Macros.fmtTime(ms / 1000L)
-        if (ai != null) line2 += " · Вес: " + Macros.fmtSize(ai.bytes) + " · Нейронов: " + ai.neurons
-        return head + "\nПоймано: " + c + " · Не поймано: " + l + " · Специально: " + p + " · Всего: " + (c + l + p) + "\n" + line2
+        val sb = StringBuilder()
+        if (ai != null) sb.append("ИИ: ").append(ai.name).append('\n')
+        sb.append(if (all) "за всё время" else "этот запуск").append(" ⇄\n")
+        sb.append("Поймано: ").append(c).append('\n')
+        sb.append("Не поймано: ").append(l).append('\n')
+        sb.append("Специально: ").append(p).append('\n')
+        sb.append("Всего: ").append(c + l + p).append('\n')
+        sb.append("Время: ").append(Macros.fmtTime(ms / 1000L))
+        if (ai != null) {
+            sb.append("\nВес: ").append(Macros.fmtSize(ai.bytes))
+            sb.append("\nНейронов: ").append(ai.neurons)
+        }
+        return sb.toString()
+    }
+
+    /** The summary on a quiet screen (macro off), only if the "always" switch is on. */
+    private fun idleSummary() {
+        if (statsOn) return
+        if (sumAlways()) {
+            loadBase()
+            showSummary()
+        } else {
+            removeView(sumView)
+            sumView = null
+        }
     }
 
     private fun refreshSummary() {
@@ -670,20 +804,20 @@ class MacroService : AccessibilityService() {
         sumView = null
         val t = TextView(this).apply {
             text = summaryText()
-            textSize = 11f
+            textSize = 10f
             setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            gravity = Gravity.START
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             background = rounded(Color.parseColor("#B0102238"), 10)
             setOnClickListener {
                 prefs.edit().putBoolean("sumAll", !sumAll()).apply()
                 refreshSummary()
             }
         }
+        val sc = screen()
         val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = dp(4)
+            x = (0.235f * sc[0]).toInt()
+            y = (0.045f * sc[1]).toInt()
         }
         if (addOverlay(t, p)) sumView = t
     }
@@ -889,6 +1023,7 @@ class MacroService : AccessibilityService() {
             return
         }
         closePanel()
+        idleSummary()
         val b = bubble ?: return
         val bl = b.layoutParams as WindowManager.LayoutParams
         val s = screen()
@@ -1099,6 +1234,21 @@ class MacroService : AccessibilityService() {
                 openPanel()
             }
         })
+        section("Камера и вид", "view")
+        cur.addView(btn("Следить за камерой: " + (if (camOn()) "да" else "нет"), grey) {
+            prefs.edit().putBoolean("camOn", !camOn()).apply()
+            openPanel()
+        })
+        cur.addView(btn("Красные точки слежения: " + (if (camDotsOn()) "да" else "нет"), grey) {
+            prefs.edit().putBoolean("camDots", !camDotsOn()).apply()
+            openPanel()
+        })
+        cur.addView(btn("Сводка всегда на экране: " + (if (sumAlways()) "да" else "нет"), grey) {
+            prefs.edit().putBoolean("sumAlways", !sumAlways()).apply()
+            idleSummary()
+            openPanel()
+        })
+        cur.addView(btn("Очистить кэш", grey) { wipeCache() })
         section("Кнопки и нажатия", "btns")
         cur.addView(btn("Интервал SHAKE: " + String.format(Locale.US, "%.2f", shakeMs() / 1000.0) + " с (изменить)", grey) {
             launchDialog("interval", "shakeMs")
@@ -1150,8 +1300,8 @@ class MacroService : AccessibilityService() {
         cur.addView(btn("Выйти из MacroFish", Color.parseColor("#6D2B2B")) { exitAll() })
 
         val sv = ScrollView(this).apply { addView(col) }
-        val pw = dp(270)
-        val ph = minOf(dp(460), s[1] - dp(24))
+        val pw = dp(232)
+        val ph = s[1] - dp(16)
         val p = lp(pw, ph).apply {
             x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
             y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
@@ -1265,6 +1415,7 @@ class MacroService : AccessibilityService() {
         if (confirmView != null) return
         mgr = true
         closePanel()
+        idleSummary()
         val b = bubble ?: return
         val bl = b.layoutParams as WindowManager.LayoutParams
         val s = screen()
@@ -1377,8 +1528,8 @@ class MacroService : AccessibilityService() {
         col.addView(btn("Закрыть меню", grey) { dismissPanel() })
 
         val sv = ScrollView(this).apply { addView(col) }
-        val pw = dp(290)
-        val ph = minOf(dp(460), s[1] - dp(24))
+        val pw = dp(250)
+        val ph = s[1] - dp(16)
         val p = lp(pw, ph).apply {
             x = if (bl.x + dp(60) + pw < s[0]) bl.x + dp(60) else (bl.x - pw - dp(8)).coerceAtLeast(0)
             y = bl.y.coerceIn(0, (s[1] - ph).coerceAtLeast(0))
@@ -1516,5 +1667,28 @@ class MacroService : AccessibilityService() {
         } catch (_: Throwable) {
         }
         say("MacroFish выключен. Чтобы вернуть меню, откройте приложение.")
+    }
+}
+
+/** Small red dots over the details of the scene the macro follows (to see what it takes for "wall"). */
+class DotsView(ctx: Context) : View(ctx) {
+    var pts: FloatArray = FloatArray(0)
+    private val paint = Paint().apply {
+        color = Color.parseColor("#FF1744")
+        isAntiAlias = true
+    }
+    private val rim = Paint().apply {
+        color = Color.WHITE
+        isAntiAlias = true
+    }
+
+    override fun onDraw(c: Canvas) {
+        val r = 7f * resources.displayMetrics.density / 2f
+        var i = 0
+        while (i + 1 < pts.size) {
+            c.drawCircle(pts[i], pts[i + 1], r + 1.5f, rim)
+            c.drawCircle(pts[i], pts[i + 1], r, paint)
+            i += 2
+        }
     }
 }

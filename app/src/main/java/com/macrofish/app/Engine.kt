@@ -19,6 +19,32 @@ class Engine(private val svc: MacroService) {
     private var vDn = 0.0
     private var nUp = 0
     private var nDn = 0
+    @Volatile
+    private var resetFlag = false
+    private var falseMiniUntil = 0L
+    private val cam = CamTrack()
+    private var camX = 1.0 // scene shift in pixels per pixel of finger drag, learned
+    private var camY = 1.0
+    private var lastCamAt = 0L
+
+    fun requestReset() {
+        resetFlag = true
+    }
+
+    /** Forget everything that was learned about speeds and the camera. */
+    fun clearLearn() {
+        vUp = 0.0
+        vDn = 0.0
+        nUp = 0
+        nDn = 0
+        cam.clear()
+        camX = 1.0
+        camY = 1.0
+        svc.camDots(null)
+    }
+
+    private fun act(o: Vision.Obs?): Boolean = o != null && o.active && now() >= falseMiniUntil
+
     private fun calibrated() = nUp >= 2 && nDn >= 2 && vUp > 20.0 && vDn < -20.0
 
     private fun now() = System.currentTimeMillis()
@@ -31,6 +57,10 @@ class Engine(private val svc: MacroService) {
     fun start() {
         if (running) return
         running = true
+        resetFlag = false
+        falseMiniUntil = 0L
+        cam.clear()
+        lastCamAt = 0L
         fgAt = 0L
         vUp = 0.0
         vDn = 0.0
@@ -122,6 +152,15 @@ class Engine(private val svc: MacroService) {
                 harpoon(proj)
                 return
             }
+            if (resetFlag) {
+                resetFlag = false
+                doReset(proj)
+                continue
+            }
+            if (svc.camOn() && now() - lastCamAt > 4000) {
+                lastCamAt = now()
+                camCheck(proj)
+            }
             if (svc.afkOn() && now() >= nextAfk) {
                 jump(proj)
                 nextAfk = now() + svc.afkMs()
@@ -141,11 +180,21 @@ class Engine(private val svc: MacroService) {
             if (waitShake(proj)) {
                 fails = 0
                 val played = minigame(proj)
+                if (resetFlag) {
+                    resetFlag = false
+                    doReset(proj)
+                    continue
+                }
                 if (played && alive()) judge(proj)
                 svc.status("пауза после рыбы")
                 pauseMs(svc.gapMs())
             } else {
                 if (!alive()) break
+                if (resetFlag) {
+                    resetFlag = false
+                    doReset(proj)
+                    continue
+                }
                 if (svc.autoCast()) {
                     fails++
                     if (fails >= 4) {
@@ -199,7 +248,7 @@ class Engine(private val svc: MacroService) {
     /** 0 = nothing known (rod in hand: cast), 1 = reel minigame is on, 2 = SHAKE is on screen (rod is cast). */
     private fun detect(proj: FrameSource): Int {
         proj.next()
-        if (proj.withFrame { Vision.miniActive(it) } == true) return 1
+        if (now() >= falseMiniUntil && proj.withFrame { Vision.miniActive(it) } == true) return 1
         val bmp = proj.withFrame { it.toBitmap(0.45f) } ?: return 0
         val p = Ocr.findShake(bmp)
         bmp.recycle()
@@ -238,6 +287,7 @@ class Engine(private val svc: MacroService) {
         var weakX = -100f
         var weakY = -100f
         var invTaps = 0
+        var miniStreak = 0
         var step = 0
         var lastStepAt = 0L
         // the allowed strip: the bait line (y ~ 0.72h), small steps along it
@@ -249,7 +299,12 @@ class Engine(private val svc: MacroService) {
         while (alive()) {
             proj.next()
             val obs = proj.withFrame { Vision.observe(it) }
-            if (obs != null && obs.active) return true
+            if (resetFlag) return false
+            if (act(obs)) {
+                if (++miniStreak >= 2) return true
+            } else {
+                miniStreak = 0
+            }
             if (!svc.autoShake()) {
                 // SHAKE is pressed by the player: just wait for the minigame
                 if (now() - t0 > 120_000) return false
@@ -340,6 +395,97 @@ class Engine(private val svc: MacroService) {
      * far from it with a long hold / release. Speeds are measured by itself. If the bar cannot be seen,
      * it presses at random for a while.
      */
+    private fun doReset(proj: FrameSource) {
+        svc.status("сброс: смотрю, что на экране")
+        svc.releaseHold()
+        vUp = 0.0
+        vDn = 0.0
+        nUp = 0
+        nDn = 0
+        cam.clear()
+        falseMiniUntil = now() + 5000
+        nap(500)
+        if (svc.camOn()) {
+            lastCamAt = now()
+            camCheck(proj)
+        }
+    }
+
+    private fun dots(proj: FrameSource) {
+        val a = cam.anchors
+        val arr = FloatArray(a.size * 2)
+        for (i in a.indices) {
+            arr[i * 2] = a[i].x.toFloat()
+            arr[i * 2 + 1] = a[i].y.toFloat()
+        }
+        svc.camDots(if (a.isEmpty()) null else arr)
+    }
+
+    /**
+     * Camera watch: remembers ~10 details of the scene, and if ALL of them moved together (the camera was turned)
+     * drags the screen back slowly, one second per step. A big turn (a player looking around) is not fought:
+     * the macro just learns the new view.
+     */
+    private fun camCheck(proj: FrameSource) {
+        proj.next()
+        if (cam.anchors.isEmpty()) {
+            proj.withFrame { cam.learn(it) }
+            dots(proj)
+            return
+        }
+        var tries = 0
+        var prevDx = 0
+        var prevDy = 0
+        var fx = 0f
+        var fy = 0f
+        while (alive() && tries < 5) {
+            proj.next()
+            val r = proj.withFrame { cam.track(it) } ?: return
+            if (r.state == CamTrack.UNKNOWN) {
+                if (r.good < 4) {
+                    // the view changed a lot (moved to another place): learn it again
+                    proj.next()
+                    proj.withFrame { cam.learn(it) }
+                    dots(proj)
+                }
+                return
+            }
+            if (r.state == CamTrack.STILL) return
+            val mag = Math.hypot(r.dx.toDouble(), r.dy.toDouble())
+            if (mag > 0.13 * proj.w) {
+                // turned a lot: that was the player (or a teleport), do not fight it
+                proj.next()
+                proj.withFrame { cam.learn(it) }
+                dots(proj)
+                return
+            }
+            if (tries > 0) {
+                // learn how far the scene moves per pixel of finger drag, with sign
+                if (Math.abs(fx) >= 10f) {
+                    val k = (r.dx - prevDx) / fx.toDouble()
+                    if (Math.abs(k) > 0.1) camX = k.coerceIn(-3.0, 3.0)
+                }
+                if (Math.abs(fy) >= 10f) {
+                    val k = (r.dy - prevDy) / fy.toDouble()
+                    if (Math.abs(k) > 0.1) camY = k.coerceIn(-3.0, 3.0)
+                }
+            }
+            prevDx = r.dx
+            prevDy = r.dy
+            fx = if (Math.abs(r.dx) > 14) (-r.dx / camX).toFloat().coerceIn(-90f, 90f) else 0f
+            fy = if (Math.abs(r.dy) > 14) (-r.dy / camY).toFloat().coerceIn(-90f, 90f) else 0f
+            val hp = svc.holdPoint(proj.w, proj.h)
+            svc.status("камера сдвинулась: тяну назад (" + r.dx + ", " + r.dy + ")")
+            svc.drag(hp.first, hp.second, hp.first + fx, hp.second + fy, 1000)
+            nap(450)
+            tries++
+        }
+        // still not back after 5 steps: take the current view as the new normal
+        proj.next()
+        proj.withFrame { cam.learn(it) }
+        dots(proj)
+    }
+
     /** After a minigame: the message "You just caught ..." at the bottom = caught, no message = lost. */
     private fun judge(proj: FrameSource) {
         svc.status("смотрю: поймал или нет")
@@ -397,7 +543,9 @@ class Engine(private val svc: MacroService) {
         val trackR = proj.w * 0.680f
         var played = false
 
-        while (alive() && now() - t0 < 90_000) {
+        var firstC = Double.NaN
+        var moved = false
+        while (alive() && !resetFlag && now() - t0 < 90_000) {
             proj.next()
             val hint = if (lastFish >= 0 && now() - lastFishT < 1500) lastFish else -1.0
             val obs = proj.withFrame { Vision.observe(it, hint) }
@@ -415,6 +563,17 @@ class Engine(private val svc: MacroService) {
             inactiveSince = 0L
             played = true
             val bars = obs.bars
+            if (bars != null) {
+                if (firstC.isNaN()) firstC = bars.center
+                if (Math.abs(bars.center - firstC) > 0.012 * proj.w) moved = true
+            }
+            if (!moved && t - t0 > 6000) {
+                // six seconds and the bar never moved, even though it was held: not a real minigame
+                falseMiniUntil = now() + 5000
+                svc.status("не мини-игра (ложное срабатывание)")
+                played = false
+                break
+            }
             if (svc.dbgOn() && t - lastDbg > 70) {
                 lastDbg = t
                 if (bars == null) {
@@ -582,6 +741,6 @@ class Engine(private val svc: MacroService) {
         svc.holdUp()
         svc.debug(null, proj.h)
         svc.status(null)
-        return played
+        return played && moved
     }
 }
