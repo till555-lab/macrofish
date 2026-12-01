@@ -24,6 +24,12 @@ class CamTrack {
     var anchors: List<Anchor> = emptyList()
         private set
 
+    /** Where each remembered detail is found now (x, y per anchor) and whether it was found at all. */
+    var curPos: FloatArray = FloatArray(0)
+        private set
+    var curOk: BooleanArray = BooleanArray(0)
+        private set
+
     fun clear() {
         anchors = emptyList()
     }
@@ -93,7 +99,9 @@ class CamTrack {
         val range = ((0.065 * f.w).toInt() / 10) * 10
         val dxs = ArrayList<Int>()
         val dys = ArrayList<Int>()
-        for (a in anchors) {
+        val pos = FloatArray(anchors.size * 2)
+        val okm = BooleanArray(anchors.size)
+        for ((ai, a) in anchors.withIndex()) {
             var best = Int.MAX_VALUE
             var bx = 0
             var by = 0
@@ -128,11 +136,17 @@ class CamTrack {
                 }
                 oy2 += 2
             }
-            if (best < 14 * N * N) { // well matched: average difference under 14 of 255
+            val matched = best < 14 * N * N // well matched: average difference under 14 of 255
+            pos[ai * 2] = (a.x + (if (matched) bx else 0)).toFloat()
+            pos[ai * 2 + 1] = (a.y + (if (matched) by else 0)).toFloat()
+            okm[ai] = matched
+            if (matched) {
                 dxs.add(bx)
                 dys.add(by)
             }
         }
+        curPos = pos
+        curOk = okm
         val good = dxs.size
         if (good < 4) return Result(UNKNOWN, 0, 0, good)
         val mx = dxs.sorted()[good / 2]

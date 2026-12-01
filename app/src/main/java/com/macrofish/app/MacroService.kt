@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.1.2-beta"
+        const val VERSION = "2.1.3-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -239,6 +239,7 @@ class MacroService : AccessibilityService() {
                     if (low.contains("screenshot") || low.contains("screencap")) continue
                     robloxFg = (p == ROBLOX)
                     if (exited) continue
+                    main.post { sumView?.visibility = if (p == ROBLOX) View.VISIBLE else View.GONE }
                     if (p == ROBLOX) {
                         wasRoblox = true
                         if (shadeHidden) main.post { restoreUi() }
@@ -517,7 +518,7 @@ class MacroService : AccessibilityService() {
     fun dbgOn(): Boolean = prefs.getBoolean("dbg", false)
     fun aiMode(): Boolean = prefs.getBoolean("ai", false)
     fun camOn(): Boolean = prefs.getBoolean("camOn", true)
-    private fun camDotsOn(): Boolean = prefs.getBoolean("camDots", true)
+    fun camDotsOn(): Boolean = prefs.getBoolean("camDots", true)
     private fun sumAlways(): Boolean = prefs.getBoolean("sumAlways", false)
     fun shakeMs(): Long = prefs.getInt("shakeMs", 100).coerceIn(10, 10000).toLong()
     fun pullMs(): Long = prefs.getInt("pullMs", 50).coerceIn(10, 10000).toLong()
@@ -540,14 +541,21 @@ class MacroService : AccessibilityService() {
                 val r = dp(if (i == 5) 13 else 9)
                 val y = h * (if (i == 5) 0.79f else 0.835f)
                 val v0 = dbgViews[i]
+                if (i == 5 && v0 is TextView) v0.text = if (xs != null && xs.size > 6 && xs[6] > 0f) "?" else ""
                 if (v0 == null) {
-                    val v = View(this).apply {
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(colors[i])
-                            setStroke(dp(2), Color.BLACK)
-                        }
+                    val bg = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(colors[i])
+                        setStroke(dp(2), Color.BLACK)
                     }
+                    val v: View = if (i == 5) TextView(this).apply {
+                        text = if (xs != null && xs.size > 6 && xs[6] > 0f) "?" else ""
+                        textSize = 16f
+                        setTextColor(Color.WHITE)
+                        setTypeface(typeface, Typeface.BOLD)
+                        gravity = Gravity.CENTER
+                        background = bg
+                    } else View(this).apply { background = bg }
                     val p = lp(r * 2, r * 2, false)
                     p.x = (x - r).toInt()
                     p.y = (y - r).toInt()
@@ -615,7 +623,7 @@ class MacroService : AccessibilityService() {
     private var dotsView: DotsView? = null
     private var resetBtn: View? = null
 
-    fun camDots(p: FloatArray?) {
+    fun camDots(p: FloatArray?, ok: BooleanArray?) {
         main.post {
             if (p == null || !camDotsOn() || !engine.running) {
                 removeView(dotsView)
@@ -625,10 +633,12 @@ class MacroService : AccessibilityService() {
             val v = dotsView
             if (v != null) {
                 v.pts = p
+                v.ok = ok
                 v.invalidate()
             } else {
                 val d = DotsView(this)
                 d.pts = p
+                d.ok = ok
                 val lpp = lp(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, false)
                 lpp.x = 0
                 lpp.y = 0
@@ -770,7 +780,7 @@ class MacroService : AccessibilityService() {
         val ai = statAi?.let { Macros.get(this, it) }
         val sb = StringBuilder()
         if (ai != null) sb.append("ИИ: ").append(ai.name).append('\n')
-        sb.append(if (all) "за всё время" else "этот запуск").append(" ⇄\n")
+        sb.append(if (all) "за всё время" else "этот запуск").append("\n")
         sb.append("Поймано: ").append(c).append('\n')
         sb.append("Не поймано: ").append(l).append('\n')
         sb.append("Специально: ").append(p).append('\n')
@@ -809,13 +819,10 @@ class MacroService : AccessibilityService() {
             gravity = Gravity.START
             setPadding(dp(8), dp(4), dp(8), dp(4))
             background = rounded(Color.parseColor("#B0102238"), 10)
-            setOnClickListener {
-                prefs.edit().putBoolean("sumAll", !sumAll()).apply()
-                refreshSummary()
-            }
+            visibility = if (robloxFg) View.VISIBLE else View.GONE
         }
         val sc = screen()
-        val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT).apply {
+        val p = lp(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, false).apply {
             x = (0.235f * sc[0]).toInt()
             y = (0.045f * sc[1]).toInt()
         }
@@ -1117,6 +1124,7 @@ class MacroService : AccessibilityService() {
             })
         }
         if (ai) col.addView(btn("🧠 Менеджер ИИ-макро", grey) { openManager() })
+        col.addView(btn("Очистить кэш", grey) { wipeCache() })
         section("Режимы", "modes")
         cur.addView(btn("Запись экрана: " + if (noRecord()) "нет (скриншоты)" else "да (быстро)", grey) { toggleRecord() })
         cur.addView(btn("Управление: " + if (pulseOn()) "импульсы (2.1)" else "как в 0.1.7", grey) {
@@ -1212,7 +1220,7 @@ class MacroService : AccessibilityService() {
         cur.addView(grow)
 
         section("Статистика", "stats")
-        cur.addView(btn("Сводка сверху: " + (if (sumAll()) "за всё время" else "этот запуск") + " (сменить)", grey) {
+        cur.addView(btn("Сводка: " + (if (sumAll()) "за всё время" else "этот запуск") + " (сменить)", grey) {
             prefs.edit().putBoolean("sumAll", !sumAll()).apply()
             refreshSummary()
             openPanel()
@@ -1248,7 +1256,6 @@ class MacroService : AccessibilityService() {
             idleSummary()
             openPanel()
         })
-        cur.addView(btn("Очистить кэш", grey) { wipeCache() })
         section("Кнопки и нажатия", "btns")
         cur.addView(btn("Интервал SHAKE: " + String.format(Locale.US, "%.2f", shakeMs() / 1000.0) + " с (изменить)", grey) {
             launchDialog("interval", "shakeMs")
@@ -1673,6 +1680,11 @@ class MacroService : AccessibilityService() {
 /** Small red dots over the details of the scene the macro follows (to see what it takes for "wall"). */
 class DotsView(ctx: Context) : View(ctx) {
     var pts: FloatArray = FloatArray(0)
+    var ok: BooleanArray? = null
+    private val grey = Paint().apply {
+        color = Color.parseColor("#9E9E9E")
+        isAntiAlias = true
+    }
     private val paint = Paint().apply {
         color = Color.parseColor("#FF1744")
         isAntiAlias = true
@@ -1686,8 +1698,9 @@ class DotsView(ctx: Context) : View(ctx) {
         val r = 7f * resources.displayMetrics.density / 2f
         var i = 0
         while (i + 1 < pts.size) {
+            val good = ok?.getOrNull(i / 2) ?: true
             c.drawCircle(pts[i], pts[i + 1], r + 1.5f, rim)
-            c.drawCircle(pts[i], pts[i + 1], r, paint)
+            c.drawCircle(pts[i], pts[i + 1], r, if (good) paint else grey)
             i += 2
         }
     }

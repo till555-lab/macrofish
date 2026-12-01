@@ -26,6 +26,7 @@ class Engine(private val svc: MacroService) {
     private var camX = 1.0 // scene shift in pixels per pixel of finger drag, learned
     private var camY = 1.0
     private var lastCamAt = 0L
+    private var unkN = 0
 
     fun requestReset() {
         resetFlag = true
@@ -40,7 +41,7 @@ class Engine(private val svc: MacroService) {
         cam.clear()
         camX = 1.0
         camY = 1.0
-        svc.camDots(null)
+        svc.camDots(null, null)
     }
 
     private fun act(o: Vision.Obs?): Boolean = o != null && o.active && now() >= falseMiniUntil
@@ -188,6 +189,11 @@ class Engine(private val svc: MacroService) {
                 if (played && alive()) judge(proj)
                 svc.status("пауза после рыбы")
                 pauseMs(svc.gapMs())
+                if (svc.camOn() && alive()) {
+                    // the fish card is gone by now: bring the camera back where it was
+                    lastCamAt = now()
+                    camCheck(proj)
+                }
             } else {
                 if (!alive()) break
                 if (resetFlag) {
@@ -300,6 +306,7 @@ class Engine(private val svc: MacroService) {
             proj.next()
             val obs = proj.withFrame { Vision.observe(it) }
             if (resetFlag) return false
+            dotsTick(proj)
             if (act(obs)) {
                 if (++miniStreak >= 2) return true
             } else {
@@ -411,14 +418,34 @@ class Engine(private val svc: MacroService) {
         }
     }
 
+    /** Dots sit where the details are NOW (grey = this detail was not found). */
     private fun dots(proj: FrameSource) {
         val a = cam.anchors
-        val arr = FloatArray(a.size * 2)
-        for (i in a.indices) {
-            arr[i * 2] = a[i].x.toFloat()
-            arr[i * 2 + 1] = a[i].y.toFloat()
+        if (a.isEmpty()) {
+            svc.camDots(null, null)
+            return
         }
-        svc.camDots(if (a.isEmpty()) null else arr)
+        val pos = cam.curPos
+        val ok = cam.curOk
+        if (pos.size == a.size * 2 && ok.size == a.size) {
+            svc.camDots(pos.copyOf(), ok.copyOf())
+        } else {
+            val arr = FloatArray(a.size * 2)
+            for (i in a.indices) {
+                arr[i * 2] = a[i].x.toFloat()
+                arr[i * 2 + 1] = a[i].y.toFloat()
+            }
+            svc.camDots(arr, BooleanArray(a.size) { true })
+        }
+    }
+
+    private var lastDotsAt = 0L
+    private fun dotsTick(proj: FrameSource) {
+        if (cam.anchors.isEmpty() || !svc.camDotsOn()) return
+        if (now() - lastDotsAt < 1000) return
+        lastDotsAt = now()
+        proj.withFrame { cam.track(it) }
+        dots(proj)
     }
 
     /**
@@ -441,15 +468,19 @@ class Engine(private val svc: MacroService) {
         while (alive() && tries < 5) {
             proj.next()
             val r = proj.withFrame { cam.track(it) } ?: return
+            dots(proj)
             if (r.state == CamTrack.UNKNOWN) {
-                if (r.good < 4) {
-                    // the view changed a lot (moved to another place): learn it again
+                // a fish card / a banner may cover the details for a moment: only the second unclear check in a row
+                // (seconds apart) means the view really changed, then learn it again
+                if (r.good < 4 && ++unkN >= 2) {
+                    unkN = 0
                     proj.next()
                     proj.withFrame { cam.learn(it) }
                     dots(proj)
                 }
                 return
             }
+            unkN = 0
             if (r.state == CamTrack.STILL) return
             val mag = Math.hypot(r.dx.toDouble(), r.dy.toDouble())
             if (mag > 0.13 * proj.w) {
@@ -524,6 +555,10 @@ class Engine(private val svc: MacroService) {
         var swapAt = 0L
         var lastFish = -1.0
         var lastFishT = 0L
+        var pf = -1.0
+        var pft = 0L
+        var fishV = 0.0
+        var lastFx = -1.0
         var pend = -1.0
         var pendT = 0L
         var velS = 0.0
@@ -584,7 +619,8 @@ class Engine(private val svc: MacroService) {
                             trackL, trackR,
                             (bars.center - bars.half).toFloat(), (bars.center + bars.half).toFloat(),
                             bars.center.toFloat(),
-                            if (bars.fishSeen) bars.fishX.toFloat() else Float.NaN
+                            if (bars.fishSeen) bars.fishX.toFloat() else if (lastFx >= 0) lastFx.toFloat() else Float.NaN,
+                            if (!bars.fishSeen && lastFx >= 0) 1f else 0f
                         ), proj.h
                     )
                 }
@@ -670,8 +706,43 @@ class Engine(private val svc: MacroService) {
                         pend = -1.0
                     }
                 }
-                val known = lastFish >= 0 && t - lastFishT < 1500
-                if (!known && usePulse) {
+                // fish speed (px/s) from the places where it was seen; when its mark is hidden the macro keeps
+                // following the guessed place (shown as a red "?")
+                if (lastFishT != pft && lastFishT > 0L) {
+                    val dtf = (lastFishT - pft) / 1000.0
+                    if (pft > 0L && dtf > 0.02 && dtf < 0.6) {
+                        val vf = ((lastFish - pf) / dtf).coerceIn(-0.6 * proj.w, 0.6 * proj.w)
+                        fishV = 0.6 * fishV + 0.4 * vf
+                    }
+                    pf = lastFish
+                    pft = lastFishT
+                }
+                val seenNow = lastFish >= 0 && t - lastFishT < 150
+                val predX = if (lastFish >= 0 && t - lastFishT < 2500)
+                    (lastFish + fishV * (t - lastFishT) / 1000.0).coerceIn(trackL.toDouble(), trackR.toDouble())
+                else -1.0
+                val fx = if (seenNow) lastFish else predX
+                lastFx = fx
+                val known = fx >= 0
+                val wm = 0.012 * proj.w
+                val atLeft = c - bars.half <= trackL + wm
+                val atRight = c + bars.half >= trackR - wm
+                val fishIn = fx >= 0 && Math.abs(fx - c) < bars.half * 0.95
+                val lostFish = known && !seenNow && Math.abs(fx - c) > bars.half * 1.6
+                if (usePulse && (atLeft || atRight) && fishIn) {
+                    // the rod sits against a wall and the fish is inside it: no reason to press, just stay
+                    pulseF = if (atRight) 1.0 else 0.0
+                    wantNow = atRight
+                    how = if (atRight) "у правой стенки, стою" else "у левой стенки, стою"
+                } else if (lostFish) {
+                    // the guessed place is outside the rod but no mark there: lost it, hope for the best
+                    if (t >= swapAt) {
+                        want = !want
+                        swapAt = t + rr(120, 260)
+                    }
+                    wantNow = want
+                    how = "потерял рыбу, наугад"
+                } else if (!known && usePulse) {
                     // fish is hidden (most likely inside the bar): small careful pulses around "stand still"
                     val f0 = if (calibrated()) (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7) else 0.5
                     pulseF = (f0 + bias + (rnd.nextDouble() - 0.5) * 0.12).coerceIn(0.0, 1.0)
@@ -688,7 +759,7 @@ class Engine(private val svc: MacroService) {
                 } else {
                     val lead = if (usePulse) 0.10 else 0.12
                     val pred = c + vel * lead
-                    var err = lastFish - pred
+                    var err = fx - pred
                     // "beginner" slips: now and then the macro gets distracted and loses the fish
                     if (t >= slipAt) {
                         if (slipUntil == 0L) slipUntil = t + rr(2500, 4000)
