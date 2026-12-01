@@ -81,6 +81,29 @@ object Vision {
      */
     fun miniActive(f: Frame): Boolean = progressFrame(f) || trackStrip(f)
 
+    /** How full the progress bar under the main bar is (0..1), counted from its left end; -1 if it is not readable. */
+    fun progressFill(f: Frame): Double {
+        val xa = (0.405 * f.w).toInt()
+        val xb = (0.595 * f.w).toInt()
+        val vals = ArrayList<Double>()
+        for (fy in doubleArrayOf(0.889, 0.893, 0.897)) {
+            val y = (fy * f.h).toInt()
+            var n = 0
+            var run = 0
+            var broken = false
+            var x = xa
+            while (x < xb) {
+                val m = minOf(f.r(x, y), f.g(x, y), f.b(x, y))
+                n++
+                if (!broken && m > 170) run++ else broken = true
+                x += 6
+            }
+            vals.add(if (n > 0) run.toDouble() / n else -1.0)
+        }
+        vals.sort()
+        return vals[1]
+    }
+
     /**
      * The main bar's dark track itself: a long uniform dark strip across the middle of the screen
      * at the bar's height (still there when the progress bar below is filled with white).

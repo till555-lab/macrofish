@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2-beta"
+        const val VERSION = "2.2.1-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -88,6 +88,9 @@ class MacroService : AccessibilityService() {
     private var runL = 0
     private var runP = 0
     private var runStart = 0L
+    private var runMs = 0L
+    @Volatile
+    private var lastPullAt = 0L
     private var lastTick = 0L
     private var pendMs = 0L
     private var statAi: String? = null
@@ -631,6 +634,11 @@ class MacroService : AccessibilityService() {
     private var dotsView: DotsView? = null
     private var resetBtn: View? = null
 
+    /** The engine pressed PULL! just now (harpoon time counts only then). */
+    fun pullSeen() {
+        lastPullAt = System.currentTimeMillis()
+    }
+
     fun camDots(p: FloatArray?, ok: BooleanArray?) {
         main.post {
             if (p == null || !camDotsOn() || !engine.running) {
@@ -697,7 +705,12 @@ class MacroService : AccessibilityService() {
         override fun run() {
             if (!statsOn) return
             val t = System.currentTimeMillis()
-            pendMs += t - lastTick
+            // in harpoon mode time only runs while the macro really presses PULL!
+            val active = !harpoonOn() || t - lastPullAt < 2500
+            if (active) {
+                pendMs += t - lastTick
+                runMs += t - lastTick
+            }
             lastTick = t
             if (pendMs >= 30000) flushStats(0, 0, 0)
             refreshSummary()
@@ -710,6 +723,7 @@ class MacroService : AccessibilityService() {
         runL = 0
         runP = 0
         runStart = System.currentTimeMillis()
+        runMs = 0L
         lastTick = runStart
         pendMs = 0L
         loadBase()
@@ -722,7 +736,7 @@ class MacroService : AccessibilityService() {
     private fun endStats() {
         if (!statsOn) return
         statsOn = false
-        pendMs += System.currentTimeMillis() - lastTick
+        if (!harpoonOn() || System.currentTimeMillis() - lastPullAt < 2500) pendMs += System.currentTimeMillis() - lastTick
         flushStats(0, 0, 0)
         removeView(sumView)
         sumView = null
@@ -784,7 +798,7 @@ class MacroService : AccessibilityService() {
         val c = if (all) baseC else runC.toLong()
         val l = if (all) baseL else runL.toLong()
         val p = if (all) baseP else runP.toLong()
-        val ms = if (all) baseMs + pendMs else System.currentTimeMillis() - runStart
+        val ms = if (all) baseMs + pendMs else runMs
         val ai = statAi?.let { Macros.get(this, it) }
         val sb = StringBuilder()
         if (ai != null) sb.append("ИИ: ").append(ai.name).append('\n')
@@ -804,6 +818,11 @@ class MacroService : AccessibilityService() {
     /** The summary on a quiet screen (macro off), only if the "always" switch is on. */
     private fun idleSummary() {
         if (statsOn) return
+        if (exited) {
+            removeView(sumView)
+            sumView = null
+            return
+        }
         if (sumAlways()) {
             loadBase()
             showSummary()
@@ -990,6 +1009,7 @@ class MacroService : AccessibilityService() {
     fun showUi() {
         exited = false
         main.post {
+            idleSummary()
             if (bubble == null) addBubble()
             say("MacroFish готов. Откройте Fisch и нажмите на рыбку.")
         }
@@ -1658,6 +1678,12 @@ class MacroService : AccessibilityService() {
     private fun removeAll() {
         dismissPanel()
         hideStopBar()
+        removeView(sumView)
+        sumView = null
+        removeView(dotsView)
+        dotsView = null
+        removeView(resetBtn)
+        resetBtn = null
         removeView(bubble)
         removeView(catcher)
         removeView(holdMark)

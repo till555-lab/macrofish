@@ -31,6 +31,9 @@ class Engine(private val svc: MacroService) {
     private var aiOld = false
     private val aiLog = ArrayList<Brain.Step>()
     private var attemptZone = 0
+    private var attemptClicks = 0
+    private var attemptMaxProg = 0.0
+    private var attemptSecs = 0.0
     private var lastFxQShown = false
     private var unkN = 0
 
@@ -237,7 +240,14 @@ class Engine(private val svc: MacroService) {
         var lastHit: FloatArray? = null
         var lastHitAt = 0L
         var repeats = 0
+        var pulling = false
+        var lastPullAt = 0L
         while (alive()) {
+            if (pulling && now() - lastPullAt > 2500) {
+                // PULL! is gone for good: the fish is out
+                pulling = false
+                svc.fishResult(true)
+            }
             proj.next()
             val bmp = proj.withFrame { it.toBitmap(0.4f) }
             var hit: FloatArray? = null
@@ -258,6 +268,9 @@ class Engine(private val svc: MacroService) {
             }
             if (hit != null) {
                 svc.status("гарпун: PULL! жму")
+                pulling = true
+                lastPullAt = now()
+                svc.pullSeen()
                 svc.tap(hit[0] + jit(6), hit[1] + jit(6), rr(45, 90).toLong())
                 pauseGap(svc.pullMs())
             } else {
@@ -562,12 +575,35 @@ class Engine(private val svc: MacroService) {
     private fun learnAttempt(caught: Boolean) {
         val b = brain ?: return
         val id = brainId ?: return
-        if (aiLog.isEmpty()) return
-        if (Macros.get(svc, id)?.learning != true) {
+        val info = Macros.get(svc, id)
+        if (aiLog.isEmpty() || info == null || !info.learning) {
+            b.cancelTrial()
             aiLog.clear()
             return
         }
-        val r = (if (caught) 10.0 else -10.0) + attemptZone
+        if (info.bytes >= Macros.BIG && !info.bigOk) {
+            // 100 MB is the limit: learning only goes on after he allows it again
+            b.cancelTrial()
+            aiLog.clear()
+            Macros.setLearningOff(svc, id)
+            svc.say("ИИ «" + info.name + "» достиг 100 МБ, обучение остановлено. Включите обучение в менеджере, если хотите продолжить.")
+            return
+        }
+        // points: caught = +10 and up to +20 for speed; lost = -10, -20, -30, -40 for losses in a row.
+        // Progress of the bar, the fish in the rod and the clicks count a little, but never turn a lost attempt into a good one.
+        val prog = attemptMaxProg.coerceIn(0.0, 1.0) * 6.0
+        val zone = attemptZone.toDouble().coerceIn(-6.0, 6.0)
+        val clicks = Math.min(8.0, attemptClicks * 0.15)
+        var r: Double
+        if (caught) {
+            b.streak = 0
+            val speed = 20.0 * (1.0 - attemptSecs / 30.0).coerceIn(0.0, 1.0)
+            r = Math.max(5.0, 10.0 + speed + prog + zone - clicks)
+        } else {
+            b.streak = Math.min(b.streak + 1, 4)
+            r = Math.min(-5.0, -10.0 * b.streak + prog + zone - clicks)
+        }
+        b.endTrial(r)
         b.update(ArrayList(aiLog), r)
         aiLog.clear()
         Macros.saveBrain(svc, id, b)
@@ -617,6 +653,8 @@ class Engine(private val svc: MacroService) {
         var moved = false
         aiLog.clear()
         attemptZone = 0
+        attemptClicks = 0
+        attemptMaxProg = 0.0
         var zoneT = t0
         val aiB = brain
         val aiLearning = aiB != null && brainId?.let { Macros.get(svc, it)?.learning } == true
@@ -624,6 +662,7 @@ class Engine(private val svc: MacroService) {
         var aiP = 0.5
         var aiLast = false
         var lastFxQ = false
+        if (aiB != null && aiLearning) aiB.beginTrial(rnd)
         while (alive() && !resetFlag && now() - t0 < 90_000) {
             proj.next()
             val hint = if (lastFish >= 0 && now() - lastFishT < 1500) lastFish else -1.0
@@ -632,6 +671,10 @@ class Engine(private val svc: MacroService) {
             if (obs == null) {
                 nap(40)
                 continue
+            }
+            if (aiB != null && obs.active) {
+                val pr = proj.withFrame { Vision.progressFill(it) } ?: -1.0
+                if (pr > attemptMaxProg) attemptMaxProg = pr
             }
             if (!obs.active) {
                 if (inactiveSince == 0L) inactiveSince = t
@@ -870,6 +913,7 @@ class Engine(private val svc: MacroService) {
                         // AI: sample the step from its hold chance while learning (it has to try things), else the likelier one
                         slotHold = if (aiLearning) rnd.nextDouble() < aiP else aiP >= 0.5
                         if (aiLearning && aiLog.size < 6000) aiLog.add(Brain.Step(ax, slotHold, aiP))
+                        if (slotHold != aiLast) attemptClicks++
                         aiLast = slotHold
                     } else {
                         acc += pulseF
@@ -893,6 +937,8 @@ class Engine(private val svc: MacroService) {
         svc.holdUp()
         svc.debug(null, proj.h)
         svc.status(null)
+        attemptSecs = (now() - t0) / 1000.0
+        if (!(played && moved)) brain?.cancelTrial()
         return played && moved
     }
 }

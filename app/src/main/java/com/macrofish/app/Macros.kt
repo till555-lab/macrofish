@@ -19,7 +19,9 @@ object Macros {
         val lost: Long = 0L,
         val purpose: Long = 0L,
         val workMs: Long = 0L,
-        val style: Int = 0
+        val style: Int = 0,
+        val attempts: Long = 0L,
+        val bigOk: Boolean = false
     )
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "macros").also { it.mkdirs() }
@@ -43,7 +45,8 @@ object Macros {
                 id, j.optString("name", id), wm / 1000L, j.optLong("neurons", 0L),
                 j.optBoolean("learning", true), f.length(),
                 c?.optLong("caught", 0L) ?: 0L, c?.optLong("lost", 0L) ?: 0L,
-                c?.optLong("lostOnPurpose", 0L) ?: 0L, wm, j.optInt("style", 0)
+                c?.optLong("lostOnPurpose", 0L) ?: 0L, wm, j.optInt("style", 0),
+                j.optJSONObject("brain")?.optLong("attempts", 0L) ?: 0L, j.optBoolean("bigOk", false)
             )
         } catch (_: Throwable) {
             null
@@ -92,12 +95,12 @@ object Macros {
     }
 
     /** style: 0 = "new" presses (100 ms steps), 1 = "old" (hold / release). The brain starts pre-schooled for it. */
-    fun create(ctx: Context, name: String, style: Int = 0): Info? {
+    fun create(ctx: Context, name: String, style: Int = 0, start: Int = style): Info? {
         val id = newId(ctx)
         val n = uniqueName(ctx, name)
         val j = blank(n)
         j.put("style", style)
-        val b = Brain.pretrained(16, style)
+        val b = Brain.pretrained(16, start)
         j.put("brain", b.toJson())
         j.put("neurons", b.neurons)
         file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
@@ -173,11 +176,22 @@ object Macros {
         f.writeText(j.toString(), Charsets.UTF_8)
     }
 
+    const val BIG = 100L * 1024L * 1024L
+
+    fun setLearningOff(ctx: Context, id: String) {
+        val f = file(ctx, id)
+        if (!f.exists()) return
+        val j = JSONObject(f.readText(Charsets.UTF_8))
+        j.put("learning", false)
+        f.writeText(j.toString(), Charsets.UTF_8)
+    }
+
     fun setLearning(ctx: Context, id: String, on: Boolean) {
         val f = file(ctx, id)
         if (!f.exists()) return
         val j = JSONObject(f.readText(Charsets.UTF_8))
         j.put("learning", on)
+        if (on && f.length() >= BIG) j.put("bigOk", true) // he allowed learning past 100 MB
         f.writeText(j.toString(), Charsets.UTF_8)
     }
 
@@ -219,5 +233,5 @@ object Macros {
         else -> "$b Б"
     }
 
-    fun summary(i: Info): String = fmtTime(i.learnSec) + " · " + fmtSize(i.bytes) + ", нейронов — " + i.neurons + " · " + (if (i.style == 1) "старые" else "новые") + " нажатия"
+    fun summary(i: Info): String = fmtTime(i.learnSec) + " · " + fmtSize(i.bytes) + ", нейронов — " + i.neurons + " · попыток " + i.attempts + " · " + (if (i.style == 1) "старые" else "новые") + " нажатия"
 }

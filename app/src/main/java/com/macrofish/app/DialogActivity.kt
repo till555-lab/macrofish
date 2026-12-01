@@ -137,6 +137,16 @@ class DialogActivity : Activity() {
         val sp2 = Spinner(this)
         sp2.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Новые (шаги по 100 мс)", "Старые (зажал / отпустил)"))
         box.addView(sp2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        box.addView(TextView(this).apply {
+            text = "Старт обучения (для пустого макро):"
+            setPadding(0, pad(12), 0, 0)
+        })
+        val sp3 = Spinner(this)
+        sp3.adapter = ArrayAdapter(
+            this, android.R.layout.simple_spinner_dropdown_item,
+            listOf("Как «новое» правило (подсказка один раз)", "Как «старое» правило (подсказка один раз)", "С нуля (случайный старт)")
+        )
+        box.addView(sp3, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         dlg().setTitle("Новый макро").setView(box)
             .setPositiveButton("Создать") { _, _ ->
                 val pos = sp.selectedItemPosition
@@ -144,7 +154,7 @@ class DialogActivity : Activity() {
                 val r = try {
                     if (pos <= 0) {
                         if (n.isEmpty()) n = "Макро " + (list.size + 1)
-                        Macros.create(this, n, sp2.selectedItemPosition)
+                        Macros.create(this, n, sp2.selectedItemPosition, sp3.selectedItemPosition)
                     } else {
                         val src = list[pos - 1]
                         if (n.isEmpty()) n = src.name + " копия"
