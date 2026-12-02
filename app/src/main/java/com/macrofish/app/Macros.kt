@@ -183,6 +183,25 @@ object Macros {
         f.writeText(outLines.joinToString("\n") + "\n", Charsets.UTF_8)
     }
 
+    /** Compares the latest 5 attempts with the 5 before them (needs 10 lines in the attempts file). */
+    fun progressLine(ctx: Context, id: String): String? {
+        val f = noteFile(ctx, id, "attempts")
+        if (!f.exists()) return null
+        val rows = try {
+            f.readLines(Charsets.UTF_8).takeLast(10).map { it.split(";") }.filter { it.size >= 5 }
+        } catch (_: Throwable) {
+            return null
+        }
+        if (rows.size < 10) return null
+        fun avg(list: List<List<String>>, i: Int) = list.mapNotNull { it[i].toDoubleOrNull() }.average()
+        val old = rows.take(5)
+        val new = rows.takeLast(5)
+        fun caught(list: List<List<String>>) = list.count { it[1] == "поймал" }
+        return "Прогресс (попытки " + rows[5][0] + "–" + rows[9][0] + " против " + rows[0][0] + "–" + rows[4][0] + "): время " +
+            String.format(java.util.Locale.US, "%.1f→%.1f", avg(old, 3), avg(new, 3)) + " с, токены " +
+            String.format(java.util.Locale.US, "%.0f→%.0f", avg(old, 2), avg(new, 2)) + ", пойманных " + caught(old) + "→" + caught(new) + " из 5"
+    }
+
     /** A readable text about the brain file. */
     fun brainText(ctx: Context, id: String): String {
         return try {

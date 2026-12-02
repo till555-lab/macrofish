@@ -645,6 +645,9 @@ class Engine(private val svc: MacroService) {
                 Math.round(attemptSecs) + ";" + Math.round(attemptMaxProg * 100) + ";" + Math.round(unseenPct) + ";" +
                 attemptClicks + ";" + b.neurons, "attempts"
         )
+        if (b.attempts >= 10 && b.attempts % 5L == 0L) {
+            Macros.progressLine(svc, id)?.let { Macros.note(svc, id, "[прогресс] $it") }
+        }
         if (mistakes.isNotEmpty()) {
             Macros.note(svc, id, "Попытка №" + b.attempts + " (" + (if (caught) "поймал" else "не поймал") + "):\n" + mistakes.joinToString("\n"), "errors")
         }

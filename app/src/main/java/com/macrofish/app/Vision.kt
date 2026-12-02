@@ -482,9 +482,15 @@ object Ocr {
         val t = result ?: return false
         for (b in t.textBlocks) for (l in b.lines) {
             val txt = l.text.lowercase().replace(Regex("[^a-z ]"), " ")
+            // only the player's own message "You just caught ..."; the pet's "Extra! Your Beak Bill caught ..." does not count
+            if (txt.contains("extra") || txt.contains("your") || txt.contains("bill")) continue
+            var hasCaught = false
+            var hasYou = false
             for (w in txt.split(' ')) {
-                if (w.length in 5..8 && lev(w, "caught") <= 1) return true
+                if (w.length in 5..8 && lev(w, "caught") <= 1) hasCaught = true
+                if (w == "you" || w == "just" || w == "yau" || w == "yoy") hasYou = true
             }
+            if (hasCaught && hasYou) return true
         }
         return false
     }

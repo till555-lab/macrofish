@@ -87,6 +87,7 @@ class Brain(initHid: Int) {
                     for (i in 0 until Math.min(hid, MAXH)) b.act[i] = true
                 }
                 b.baseG = j.optDouble("baseG", 0.0)
+                b.recentR = j.optDouble("recentR", j.optDouble("baseR", 0.0))
                 b.varG = j.optDouble("varG", 0.04)
                 b.baseR = j.optDouble("baseR", 0.0)
                 b.varR = j.optDouble("varR", 25.0)
@@ -107,6 +108,8 @@ class Brain(initHid: Int) {
     var baseR = 0.0
     var varR = 25.0
     var baseG = 0.0
+    /** A fast average of the latest attempts (about the last 3-4): what a neuron trial is compared with. */
+    var recentR = 0.0
     var varG = 0.04
     var attempts = 0L
     /** Attempts lost in a row (the penalty grows with it). */
@@ -173,7 +176,11 @@ class Brain(initHid: Int) {
     /** Learn from one attempt: r = its points. Better than usual -> do the same more, worse -> less. */
     fun update(steps: List<Step>, r: Double) {
         if (steps.isEmpty()) return
-        if (attempts == 0L) baseR = r
+        if (attempts == 0L) {
+            baseR = r
+            recentR = r
+        }
+        recentR = 0.7 * recentR + 0.3 * r
         varR = 0.9 * varR + 0.1 * (r - baseR) * (r - baseR)
         baseR = 0.9 * baseR + 0.1 * r
         attempts++
@@ -230,7 +237,7 @@ class Brain(initHid: Int) {
             if (trialIdx >= 0) {
                 act[trialIdx] = false
                 trialKind = 1
-                trialBase = baseR
+                trialBase = recentR
             }
         } else if (roll < 0.80 && n < MAXH) {
             val free = MAXH - n
@@ -250,7 +257,7 @@ class Brain(initHid: Int) {
                 w2[j] = ((rnd.nextDouble() - 0.5) * 0.2).toFloat()
                 act[j] = true
                 trialKind = 2
-                trialBase = baseR
+                trialBase = recentR
             }
         }
     }
@@ -299,6 +306,7 @@ class Brain(initHid: Int) {
         for (j2 in 0 until MAXH) sb.append(if (act[j2]) '1' else '0')
         j.put("act", sb.toString())
         j.put("baseG", baseG)
+        j.put("recentR", recentR)
         j.put("varG", varG)
         j.put("baseR", baseR)
         j.put("varR", varR)

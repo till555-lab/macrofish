@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.4-beta"
+        const val VERSION = "2.2.5-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -1551,6 +1551,32 @@ class MacroService : AccessibilityService() {
         }
     }
 
+    /** Brain + thoughts + mistakes + attempts in one message. */
+    private fun exportAll(m: Macros.Info) {
+        val uris = ArrayList<Uri>()
+        uris.add(Uri.parse("content://" + ShareProvider.AUTH + "/" + m.id + ".json?n=" + Uri.encode("мозг_" + m.name + ".json")))
+        for ((k, t) in listOf("info" to "мысли", "errors" to "ошибки", "attempts" to "попытки")) {
+            if (Macros.noteFile(this, m.id, k).exists()) {
+                uris.add(Uri.parse("content://" + ShareProvider.AUTH + "/" + k + "_" + m.id + ".txt?n=" + Uri.encode(t + "_" + m.name + ".txt")))
+            }
+        }
+        val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            val cd = ClipData.newRawUri("all", uris[0])
+            for (u in uris.drop(1)) cd.addItem(ClipData.Item(u))
+            clipData = cd
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            closePanel()
+            startActivity(Intent.createChooser(send, "Всё про ИИ «" + m.name + "»").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            say("Не удалось открыть «Поделиться».")
+            openBrainPage(m)
+        }
+    }
+
     /** The "brain" page of one AI macro: its files, a short look at each and a share button. */
     private fun openBrainPage(m: Macros.Info) {
         mgr = true
@@ -1567,6 +1593,7 @@ class MacroService : AccessibilityService() {
         }
         col.addView(label("🧠 Мозг: " + m.name, 16f, Color.WHITE, true))
         col.addView(btn("← Назад в менеджер", grey) { openManager() })
+        col.addView(btn("📤 Поделиться всё сразу", Color.parseColor("#2E7D32")) { exportAll(m) })
         fun fileCard(title: String, preview: String, readText: () -> String, share: () -> Unit) {
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
