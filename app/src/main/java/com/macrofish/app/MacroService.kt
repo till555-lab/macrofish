@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.6-beta"
+        const val VERSION = "2.2.7-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -844,7 +844,7 @@ class MacroService : AccessibilityService() {
         val ms = if (all) baseMs + pendMs else runMs
         val ai = statAi?.let { Macros.get(this, it) }
         val sb = StringBuilder()
-        sb.append("Панель MacroFish\n")
+        sb.append("Сводка макро\n")
         if (ai != null) sb.append("ИИ: ").append(ai.name).append('\n')
         sb.append(if (all) "за всё время" else "этот запуск").append("\n")
         sb.append("Поймано: ").append(c).append('\n')
@@ -854,7 +854,7 @@ class MacroService : AccessibilityService() {
         sb.append("Время: ").append(Macros.fmtTime(ms / 1000L))
         if (ai != null) {
             sb.append("\nВес: ").append(Macros.fmtSize(ai.bytes))
-            sb.append("\nНейронов: ").append(ai.neurons).append(" (рабочих ").append(ai.working).append(")")
+            sb.append("\nНейронов: ").append(ai.neurons).append(" из ").append(Brain.MAXH).append(" слотов (свободно ").append(Brain.MAXH - ai.neurons).append(")")
             sb.append("\nПопыток: ").append(ai.attempts)
             sb.append("\nТокены всего: ").append(ai.tokens)
             sb.append("\nТокены попытка: ").append(Math.round(tokLive))
@@ -1198,10 +1198,6 @@ class MacroService : AccessibilityService() {
                 prefs.edit().putBoolean("autoMini", !autoMini()).apply()
                 openPanel()
             })
-            col.addView(btn("Простой режим (без проверок мини-игры): " + if (simpleMode()) "да" else "нет", grey) {
-                prefs.edit().putBoolean("simpleMode", !simpleMode()).apply()
-                openPanel()
-            })
         }
         if (ai) col.addView(btn("🧠 Менеджер ИИ-макро", grey) { openManager() })
         col.addView(btn("🧹 Очистить кэш", grey) { wipeCache() })
@@ -1285,6 +1281,13 @@ class MacroService : AccessibilityService() {
             openPanel()
         })
         if (!engine.running) cur.addView(btn("Тест заброса", grey) { testCast() })
+        if (!hMode) {
+            cur.addView(btn("Простой режим (без проверок мини-игры): " + if (simpleMode()) "да" else "нет", grey) {
+                prefs.edit().putBoolean("simpleMode", !simpleMode()).apply()
+                openPanel()
+            })
+            cur.addView(label("Простой режим: только заброс → поиск SHAKE → заброс снова. Мини-игра ищется лишь после нажатого SHAKE.", 12f, Color.parseColor("#B8C7D9")))
+        }
 
         // pause after a fish
         val gm = prefs.getInt("gapMs", 3000)
@@ -1644,7 +1647,7 @@ class MacroService : AccessibilityService() {
         }
         fileCard(
             "Мозг (правила игры, веса)",
-            "нейронов " + m.neurons + " · попыток " + m.attempts + " · " + Macros.fmtSize(m.bytes) + " · токены всего " + m.tokens,
+            "нейронов " + m.neurons + " из " + Brain.MAXH + " · попыток " + m.attempts + " · " + Macros.fmtSize(m.bytes) + " · токены всего " + m.tokens,
             { Macros.brainText(this, m.id) }
         ) { exportMacro(m) }
         fileCard("Мысли (как он думает)", Macros.tail(this, m.id, "info", 2), { Macros.tail(this, m.id, "info", 80) }) {

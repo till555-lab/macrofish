@@ -510,6 +510,9 @@ object Ocr {
         return false
     }
 
+    /** What the last SHAKE search read on the screen (for the errors file when SHAKE is not found). */
+    @Volatile var lastRead: String = ""
+
     fun findShake(bmp: Bitmap): FloatArray? {
         val latch = CountDownLatch(1)
         var result: Text? = null
@@ -521,6 +524,17 @@ object Ocr {
             .addOnFailureListener { latch.countDown() }
         if (!latch.await(3, TimeUnit.SECONDS)) return null
         val t = result ?: return null
+        run {
+            val parts = ArrayList<String>()
+            for (b in t.textBlocks) for (l in b.lines) {
+                val bb = l.boundingBox ?: continue
+                val txt = l.text.replace('\n', ' ').trim()
+                if (txt.isNotEmpty() && parts.size < 14) {
+                    parts.add("«" + txt.take(24) + "» (" + Math.round(100f * bb.exactCenterX() / bmp.width) + "%," + Math.round(100f * bb.exactCenterY() / bmp.height) + "%)")
+                }
+            }
+            lastRead = if (parts.isEmpty()) "ничего" else parts.joinToString("; ")
+        }
         var best: FloatArray? = null
         var bestZ = 0
         var bestG = 0

@@ -212,17 +212,18 @@ object Macros {
         return try {
             val j = JSONObject(file(ctx, id).readText(Charsets.UTF_8))
             val b = Brain.fromJson(j.getJSONObject("brain")) ?: return "(мозг не прочитан)"
-            var big = 0.0
-            var n = 0
-            for (k in 0 until Brain.MAXH) if (b.act[k]) {
-                big += Math.abs(b.w2[k])
-                n++
-            }
-            "Нейронов (включённых): " + b.neurons + " (рабочих " + b.working + ") из " + Brain.MAXH + "\nПопыток обучения: " + b.attempts +
-                "\nПроигрышей подряд сейчас: " + b.streak + "\nСредние очки за попытку: " + Math.round(b.baseR) +
-                "\nСредняя «сила» выходных связей: " + String.format(java.util.Locale.US, "%.2f", if (n > 0) big / n else 0.0) +
-                "\nСтиль нажатий: " + (if (j.optInt("style", 0) == 1) "старые" else "новые") +
-                "\nОбучение: " + (if (j.optBoolean("learning", true)) "включено" else "остановлено")
+            val sb = StringBuilder()
+            sb.append("Нейронов включено: ").append(b.neurons).append(" из ").append(Brain.MAXH).append(" слотов (свободно ")
+                .append(Brain.MAXH - b.neurons).append(")\nПопыток обучения: ").append(b.attempts)
+                .append("\nПроигрышей подряд сейчас: ").append(b.streak)
+                .append("\nСредние очки за попытку: ").append(Math.round(b.baseR))
+                .append("\nСредние очки по удочкам (узкая / средняя / широкая): ")
+                .append(Math.round(b.recentBy[0])).append(" / ").append(Math.round(b.recentBy[1])).append(" / ").append(Math.round(b.recentBy[2]))
+                .append("\nСтиль нажатий: ").append(if (j.optInt("style", 0) == 1) "старые" else "новые")
+                .append("\nОбучение: ").append(if (j.optBoolean("learning", true)) "включено" else "остановлено")
+                .append("\n\nНейроны (№: на что смотрит и куда толкает):")
+            for (k in 0 until Brain.MAXH) if (b.act[k]) sb.append("\n№").append(k).append(": ").append(b.describe(k))
+            sb.toString()
         } catch (_: Throwable) {
             "(мозг не прочитан)"
         }

@@ -47,6 +47,7 @@ class Engine(private val svc: MacroService) {
     private var lastFxQShown = false
     private var unkN = 0
     private var betterNote = 0.0
+    private var lastOcrNote = 0L
     private var calmNext = false
     private var invIgnoreUntil = 0L
     private var invOkFrames = 0
@@ -417,6 +418,10 @@ class Engine(private val svc: MacroService) {
                 bmp.recycle()
             }
             svc.status(if (px >= 0f) "SHAKE найден, жму" else "SHAKE: не вижу")
+            if (px < 0f && miss % 12 == 5 && now() - lastOcrNote > 10_000) {
+                lastOcrNote = now()
+                brainId?.let { Macros.note(svc, it, "[OCR не нашёл SHAKE] читает: " + Ocr.lastRead, "errors") }
+            }
             if (px >= 0f) {
                 var ox = jit(5)
                 var oy = jit(5)
@@ -639,14 +644,18 @@ class Engine(private val svc: MacroService) {
             }
             b.avgSecs = if (b.avgSecs <= 0.0) attemptSecs else 0.8 * b.avgSecs + 0.2 * attemptSecs
             betterNote = if (better >= 0.5) better else 0.0
-            r = Math.max(5.0, 10.0 + speed + better + prog + zone - clicks)
+            r = Math.max(5.0, 10.0 + speed + prog + zone - clicks)
         } else {
             b.streak = Math.min(b.streak + 1, 4)
             r = Math.min(-5.0, -10.0 * b.streak + prog + zone - clicks)
         }
-        b.endTrial(r)
+        val bucket = if (halfN > 0) {
+            val pct = 100.0 * halfSum / halfN * 2
+            if (pct < 45) 0 else if (pct < 75) 1 else 2
+        } else 1
+        b.endTrial(r, bucket)
         val trialNote = b.lastTrialNote
-        b.update(ArrayList(aiLog), r)
+        b.update(ArrayList(aiLog), r, bucket)
         val stepsN = aiLog.size
         aiLog.clear()
         Macros.saveBrain(svc, id, b)
@@ -661,10 +670,10 @@ class Engine(private val svc: MacroService) {
         sb.append(", шагов ").append(stepsN).append(", переключений ").append(attemptClicks)
         sb.append(", прогресс ").append(Math.round(attemptMaxProg * 100)).append("%")
         sb.append(", рыбы не видно ").append(Math.round(unseenPct)).append("% времени (").append(unseenBouts).append(" раз)")
-        sb.append(", нейронов ").append(b.neurons).append(" (рабочих ").append(b.working).append(")")
+        sb.append(", нейронов ").append(b.neurons).append(" из ").append(Brain.MAXH)
         if (halfN > 0) sb.append(", удочка ~").append(Math.round(100 * halfSum / halfN * 2)).append("% дорожки")
         if (fvN > 0) sb.append(", рыба ~").append(String.format(java.util.Locale.US, "%.2f", fvSum / fvN)).append(" дорожки/с")
-        if (betterNote > 0.0) sb.append(", быстрее обычного +").append(Math.round(betterNote))
+        if (betterNote > 0.0) sb.append(", молодец: быстрее обычного на ").append(Math.round(betterNote * 10)).append("%")
         if (trialNote.isNotEmpty()) sb.append(". Проба: ").append(trialNote)
         if (unseenPct > 25) sb.append(". Думаю: рыба часто пропадает (возможно, прячется внутри удочки), играю по догадке")
         if (attemptClicks > attemptSecs * 3.5) sb.append(". Думаю: слишком много переключений, нужно тыкать реже")
@@ -749,10 +758,15 @@ class Engine(private val svc: MacroService) {
         val aiLearning = aiB != null && brainId?.let { Macros.get(svc, it)?.learning } == true
         var aiX: FloatArray? = null
         var aiP = 0.5
+        var aiPn = 0.5
         var aiLast = false
         var aiSwitchT = t0
         var lastFxQ = false
-        if (aiB != null && aiLearning) aiB.beginTrial(rnd)
+        if (aiB != null && aiLearning) {
+            aiB.beginTrial(rnd)
+            val tn = aiB.trialStartNote()
+            if (tn.isNotEmpty()) brainId?.let { Macros.note(svc, it, "[нейроны] " + java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.US).format(java.util.Date()) + " " + tn) }
+        }
         while (alive() && !resetFlag && now() - t0 < 90_000) {
             proj.next()
             val hint = if (lastFish >= 0 && now() - lastFishT < 1500) lastFish else -1.0
@@ -982,7 +996,13 @@ class Engine(private val svc: MacroService) {
                     // how long ago the last switch hold/release was (0 = just now, 1 = a second or more)
                     x[9] = ((t - aiSwitchT) / 1000.0).coerceIn(0.0, 1.0).toFloat()
                     aiX = x
-                    aiP = if (aiLearning) Brain.sharpen(aiB.forward(x)) else aiB.forward(x)
+                    val pn = if (aiLearning) Brain.sharpen(aiB.forward(x)) else aiB.forward(x)
+                    aiPn = pn
+                    // the fish is outside the rod: a simple rule is mixed in, so it chases the fish instead of standing still
+                    aiP = if (aiD > 1.0) {
+                        val mixed = 0.5 * pn + 0.5 * Brain.teacher(x, if (aiOld) 1 else 0)
+                        if (aiLearning) Brain.clamp(mixed, 0.03, 0.97) else mixed
+                    } else pn
                     pulseF = aiP
                     wantNow = aiP >= 0.5
                     how = if (aiOld) "ИИ (старые нажатия)" else "ИИ"
@@ -1060,7 +1080,7 @@ class Engine(private val svc: MacroService) {
                                     String.format(java.util.Locale.US, "%.2f", ls.p) + ")")
                             }
                         }
-                        val ns = Brain.Step(ax, slotHold, aiP)
+                        val ns = Brain.Step(ax, slotHold, aiPn)
                         if (aiLearning && aiLog.size < 6000) aiLog.add(ns)
                         lastStep = ns
                         prevSwitch = slotHold != aiLast

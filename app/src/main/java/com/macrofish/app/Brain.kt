@@ -19,7 +19,7 @@ class Brain(initHid: Int) {
 
     companion object {
         const val NIN = 10
-        const val MAXH = 64
+        const val MAXH = 512
         const val MINH = 8
         /** A trial lasts this many real attempts: one attempt is too noisy to judge a neuron. */
         const val TRIAL_LEN = 3
@@ -78,8 +78,10 @@ class Brain(initHid: Int) {
                 val a3 = j.getJSONArray("w2")
                 val n = a2.length()
                 val b = Brain(0)
-                val oldN = if (a1.length() > 0 && a1.length() % MAXH == 0) a1.length() / MAXH else NIN
-                for (jn in 0 until MAXH) {
+                // the file may come from an older version with fewer slots / inputs: its own sizes are read from the arrays
+                val oldH = Math.max(1, n)
+                val oldN = if (a1.length() >= oldH && a1.length() % oldH == 0) a1.length() / oldH else NIN
+                for (jn in 0 until Math.min(oldH, MAXH)) {
                     for (i in 0 until NIN) {
                         // inputs that did not exist in the older brain start at 0 (they change nothing until learned)
                         b.w1[jn * NIN + i] = if (i < oldN) a1.getDouble(jn * oldN + i).toFloat() else 0f
@@ -103,6 +105,12 @@ class Brain(initHid: Int) {
                 b.attempts = j.optLong("attempts", 0L)
                 b.streak = j.optInt("streak", 0)
                 b.avgSecs = j.optDouble("avgSecs", 0.0)
+                val rb = j.optJSONArray("recentBy")
+                val sb2 = j.optJSONArray("seenBy")
+                for (q in 0 until 3) {
+                    b.recentBy[q] = rb?.optDouble(q, b.recentR) ?: b.recentR
+                    b.seenBy[q] = sb2?.optInt(q, 0) ?: 0
+                }
                 b
             } catch (_: Throwable) {
                 null
@@ -126,6 +134,9 @@ class Brain(initHid: Int) {
     var streak = 0
     /** Fast average of how many seconds a caught fish took (for the "faster than usual" bonus). 0 = not known yet. */
     var avgSecs = 0.0
+    /** Fast average of points per rod size (0 = narrow, 1 = medium, 2 = wide): a neuron trial is judged against the SAME rod size. */
+    val recentBy = DoubleArray(3)
+    val seenBy = IntArray(3)
     private val h = FloatArray(MAXH)
 
     /** What the last neuron trial was and how it ended (for the thoughts file). */
@@ -155,7 +166,7 @@ class Brain(initHid: Int) {
     val neurons: Int get() {
         var c = 0
         for (j in 0 until MAXH) if (act[j]) c++
-        return c + 1
+        return c
     }
 
     /** Neurons that really change the answer (the output weight is not close to zero), plus the bias. */
@@ -198,8 +209,12 @@ class Brain(initHid: Int) {
     }
 
     /** Learn from one attempt: r = its points. Better than usual -> do the same more, worse -> less. */
-    fun update(steps: List<Step>, r: Double) {
+    fun update(steps: List<Step>, r: Double, bucket: Int = 1) {
         if (steps.isEmpty()) return
+        val bk = bucket.coerceIn(0, 2)
+        if (seenBy[bk] == 0) recentBy[bk] = recentR
+        recentBy[bk] = 0.7 * recentBy[bk] + 0.3 * r
+        seenBy[bk]++
         if (attempts == 0L) {
             baseR = r
             recentR = r
@@ -241,6 +256,39 @@ class Brain(initHid: Int) {
         return c
     }
 
+    private val inNames = arrayOf(
+        "где рыба относительно удочки", "скорость удочки", "скорость рыбы", "место слева", "место справа",
+        "видна ли рыба", "ширина удочки", "зажато ли сейчас", "где будет рыба через 0.3 с", "время с последнего переключения"
+    )
+
+    /** A short human description of what a neuron looks at and what it pushes to. */
+    fun describe(j: Int): String {
+        var a = -1
+        var b = -1
+        for (i in 0 until NIN) {
+            val v = Math.abs(w1[j * NIN + i])
+            if (a < 0 || v > Math.abs(w1[j * NIN + a])) {
+                b = a
+                a = i
+            } else if (b < 0 || v > Math.abs(w1[j * NIN + b])) b = i
+        }
+        val sb = StringBuilder("смотрит на: ")
+        if (a >= 0) sb.append(inNames[a])
+        if (b >= 0) sb.append(", ").append(inNames[b])
+        sb.append("; ").append(if (w2[j] > 0.15f) "толкает зажать" else if (w2[j] < -0.15f) "толкает отпустить" else "почти ничего не меняет")
+        sb.append(" (сила ").append(String.format(java.util.Locale.US, "%.2f", w2[j])).append(")")
+        return sb.toString()
+    }
+
+    private val mutIdx = ArrayList<Int>()
+    private var mutW1 = FloatArray(0)
+    private var mutB1 = FloatArray(0)
+    private var mutW2 = FloatArray(0)
+    private var trialNew = ""
+
+    /** The description that goes into the thoughts when a trial starts. */
+    fun trialStartNote(): String = trialNew
+
     /** Before an attempt: sometimes try the game without one neuron, or with a new one (a trial goes on for several attempts). */
     fun beginTrial(rnd: Random) {
         if (trialKind != 0) return // the running trial goes on
@@ -248,7 +296,45 @@ class Brain(initHid: Int) {
         if (attempts < 3) return
         val roll = rnd.nextDouble()
         val n = activeCount()
-        if (roll < 0.30 && n > MINH) {
+        trialNew = ""
+        if (roll >= 0.65 && n > 0) {
+            // mutation: a few neurons get their weights shaken, the old ones are remembered
+            mutIdx.clear()
+            val cnt = Math.min(3, n)
+            var guard = 0
+            while (mutIdx.size < cnt && guard++ < 50) {
+                val pick = rnd.nextInt(n)
+                var k = 0
+                for (j in 0 until MAXH) if (act[j]) {
+                    if (k == pick) {
+                        if (!mutIdx.contains(j)) mutIdx.add(j)
+                        break
+                    }
+                    k++
+                }
+            }
+            mutW1 = FloatArray(mutIdx.size * NIN)
+            mutB1 = FloatArray(mutIdx.size)
+            mutW2 = FloatArray(mutIdx.size)
+            for ((q, j) in mutIdx.withIndex()) {
+                for (i in 0 until NIN) {
+                    mutW1[q * NIN + i] = w1[j * NIN + i]
+                    w1[j * NIN + i] = (w1[j * NIN + i] + rnd.nextGaussian() * 0.25).toFloat().coerceIn(-6f, 6f)
+                }
+                mutB1[q] = b1[j]
+                mutW2[q] = w2[j]
+                b1[j] = (b1[j] + rnd.nextGaussian() * 0.15).toFloat().coerceIn(-6f, 6f)
+                w2[j] = (w2[j] + rnd.nextGaussian() * 0.25).toFloat().coerceIn(-6f, 6f)
+            }
+            trialKind = 3
+            trialIdx = mutIdx[0]
+            trialBase = recentR
+            trialN = 0
+            trialSum = 0.0
+            trialNew = "мутация нейронов " + mutIdx.joinToString(", ") { "№$it" }
+            return
+        }
+        if (roll < 0.22 && n > MINH) {
             // switch off: a neuron that hardly matters is the likeliest pick, but any can be tried
             val pick = rnd.nextInt(n)
             var k = 0
@@ -260,13 +346,14 @@ class Brain(initHid: Int) {
                 k++
             }
             if (trialIdx >= 0) {
+                trialNew = "выключаю нейрон №" + trialIdx + ": " + describe(trialIdx)
                 act[trialIdx] = false
                 trialKind = 1
                 trialBase = recentR
                 trialN = 0
                 trialSum = 0.0
             }
-        } else if (roll < 0.85 && n < MAXH) {
+        } else if (roll < 0.65 && n < MAXH) {
             val free = MAXH - n
             val pick = rnd.nextInt(free)
             var k = 0
@@ -317,8 +404,18 @@ class Brain(initHid: Int) {
                 trialBase = recentR
                 trialN = 0
                 trialSum = 0.0
+                trialNew = "новый нейрон №" + j + (if (trialSrc >= 0) " (копия №$trialSrc)" else " (с нуля)") + ": " + describe(j)
             }
         }
+    }
+
+    private fun undoMut() {
+        for ((q, j) in mutIdx.withIndex()) {
+            for (i in 0 until NIN) w1[j * NIN + i] = mutW1[q * NIN + i]
+            b1[j] = mutB1[q]
+            w2[j] = mutW2[q]
+        }
+        mutIdx.clear()
     }
 
     private fun undoAdd() {
@@ -329,20 +426,25 @@ class Brain(initHid: Int) {
     }
 
     /** The attempt is over with points r: after several attempts keep the change if it was not worse, otherwise bring things back. */
-    fun endTrial(r: Double) {
+    fun endTrial(r: Double, bucket: Int = 1) {
         if (trialKind == 0 || trialIdx < 0) return
-        trialSum += r
+        // judged against the usual points for the SAME rod size
+        val bk = bucket.coerceIn(0, 2)
+        val usual = if (seenBy[bk] >= 3) recentBy[bk] else recentR
+        trialSum += r - usual
+        trialBase = usual
         trialN++
         val j = trialIdx
         if (trialN < TRIAL_LEN) {
-            lastTrialNote = (if (trialKind == 1) "проба: нейрон №" + j + " выключен" else "проба: добавлен нейрон №" + j) +
+            lastTrialNote = (if (trialKind == 1) "нейрон №" + j + " выключен" else if (trialKind == 2) "добавлен нейрон №" + j else "мутация") +
                 ", попытка " + trialN + " из " + TRIAL_LEN
             return
         }
         val mean = trialSum / trialN
         // taking a neuron away must not make it worse; adding one may cost a little noise
-        val notWorse = if (trialKind == 1) mean >= trialBase - 1.5 else mean >= trialBase - 2.0
-        val pts = " (очки в среднем " + Math.round(mean) + ", обычно " + Math.round(trialBase) + ", попыток " + trialN + ")"
+        val notWorse = if (trialKind == 1) mean >= -1.5 else if (trialKind == 2) mean >= -2.0 else mean >= 0.0
+        val pts = " (в среднем " + (if (mean >= 0) "+" else "") + String.format(java.util.Locale.US, "%.1f", mean) +
+            " к обычным очкам для такой удочки, попыток " + trialN + ")"
         if (trialKind == 1) {
             if (!notWorse) {
                 act[j] = true // it was needed: put it back
@@ -356,12 +458,19 @@ class Brain(initHid: Int) {
                 undoAdd()
                 lastTrialNote = "добавил нейрон №" + j + ", стало хуже, убрал" + pts
             } else lastTrialNote = "добавил нейрон №" + j + " (копия нейрона №" + trialSrc + "), не хуже, оставил" + pts
+        } else if (trialKind == 3) {
+            val names = mutIdx.joinToString(", ") { "№$it" }
+            if (!notWorse) {
+                undoMut()
+                lastTrialNote = "мутация нейронов $names: стало хуже, вернул старые веса" + pts
+            } else lastTrialNote = "мутация нейронов $names: лучше или так же, оставил новые веса" + pts
         }
         trialKind = 0
         trialIdx = -1
         trialSrc = -1
         trialN = 0
         trialSum = 0.0
+        mutIdx.clear()
     }
 
     /** The attempt did not count (not a real minigame): a trial that has not counted anything yet is undone, a running one just waits. */
@@ -370,6 +479,7 @@ class Brain(initHid: Int) {
         if (trialN > 0) return
         if (trialKind == 1 && trialIdx >= 0) act[trialIdx] = true
         if (trialKind == 2 && trialIdx >= 0) undoAdd()
+        if (trialKind == 3) undoMut()
         trialKind = 0
         trialIdx = -1
         trialSrc = -1
@@ -398,6 +508,8 @@ class Brain(initHid: Int) {
         j.put("attempts", attempts)
         j.put("streak", streak)
         j.put("avgSecs", avgSecs)
+        j.put("recentBy", JSONArray().also { a -> for (v in recentBy) a.put(v) })
+        j.put("seenBy", JSONArray().also { a -> for (v in seenBy) a.put(v) })
         return j
     }
 }

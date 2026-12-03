@@ -11,8 +11,8 @@ android {
         applicationId = "com.macrofish.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 22
-        versionName = "2.2.6-beta"
+        versionCode = 23
+        versionName = "2.2.7-beta"
     }
 
     signingConfigs {
