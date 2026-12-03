@@ -995,14 +995,23 @@ class Engine(private val svc: MacroService) {
                     x[8] = Brain.clamp((fx + fishV * 0.3 - (c + vel * 0.3)) / bars.half / 4.0, -1.0, 1.0).toFloat()
                     // how long ago the last switch hold/release was (0 = just now, 1 = a second or more)
                     x[9] = ((t - aiSwitchT) / 1000.0).coerceIn(0.0, 1.0).toFloat()
+                    // the pulse controller (as in the normal macro): short even pulses near the fish, long hold / release far away
+                    val aiErr = fx - (c + vel * 0.10)
+                    val aiF0 = if (calibrated()) (-vDn / (vUp - vDn)).coerceIn(0.3, 0.7) else 0.5
+                    val aiFar = Math.max(bars.half * 1.0, 0.02 * proj.w)
+                    val aiDt = (if (lastBiasT == 0L) 0L else (t - lastBiasT).coerceIn(0L, 200L)) / 1000.0
+                    lastBiasT = t
+                    if (aiErr * lastErr < 0) bias *= 0.5
+                    lastErr = aiErr
+                    bias = if (Math.abs(aiErr) > aiFar) bias * 0.9 else (bias + (aiErr / aiFar) * aiDt * 0.4).coerceIn(-0.2, 0.2)
+                    val pc = Brain.clamp(duty(aiErr, (aiF0 + bias).coerceIn(0.1, 0.9), aiFar), 0.03, 0.97)
+                    x[10] = (pc * 2.0 - 1.0).toFloat()
                     aiX = x
-                    val pn = if (aiLearning) Brain.sharpen(aiB.forward(x)) else aiB.forward(x)
-                    aiPn = pn
-                    // the fish is outside the rod: a simple rule is mixed in, so it chases the fish instead of standing still
-                    aiP = if (aiD > 1.0) {
-                        val mixed = 0.5 * pn + 0.5 * Brain.teacher(x, if (aiOld) 1 else 0)
-                        if (aiLearning) Brain.clamp(mixed, 0.03, 0.97) else mixed
-                    } else pn
+                    // the AI is a correction on top of the controller: the push of the net is added to the controller's logit
+                    val zc = Math.log(pc / (1.0 - pc))
+                    val zAll = zc + aiB.forwardZ(x).coerceIn(-3.0, 3.0) // the correction can bend the controller, not overrule it completely
+                    val pAll = 1.0 / (1.0 + Math.exp(-zAll))
+                    aiP = if (aiLearning) Brain.clamp(pAll, 0.03, 0.97) else pAll
                     pulseF = aiP
                     wantNow = aiP >= 0.5
                     how = if (aiOld) "ИИ (старые нажатия)" else "ИИ"
@@ -1064,7 +1073,12 @@ class Engine(private val svc: MacroService) {
                     val ax = aiX
                     if (ax != null) {
                         // AI: sample the step from its hold chance while learning (it has to try things), else the likelier one
-                        slotHold = if (aiLearning) rnd.nextDouble() < aiP else aiP >= 0.5
+                        // even pulses (the chance is spread over the steps, like a person tapping); while learning
+                        // now and then (5 %) the opposite is tried, so there is something new to learn from
+                        acc += aiP
+                        slotHold = acc >= 1.0
+                        if (slotHold) acc -= 1.0
+                        if (aiLearning && rnd.nextDouble() < 0.05) slotHold = !slotHold
                         // judge the previous step by what came after it: fish near the rod's centre is good, a useless
                         // switch costs a little (only a tenth of the full price at the start), a fish that just
                         // slipped out of the rod is that step's mistake
@@ -1080,7 +1094,7 @@ class Engine(private val svc: MacroService) {
                                     String.format(java.util.Locale.US, "%.2f", ls.p) + ")")
                             }
                         }
-                        val ns = Brain.Step(ax, slotHold, aiPn)
+                        val ns = Brain.Step(ax, slotHold, aiP)
                         if (aiLearning && aiLog.size < 6000) aiLog.add(ns)
                         lastStep = ns
                         prevSwitch = slotHold != aiLast

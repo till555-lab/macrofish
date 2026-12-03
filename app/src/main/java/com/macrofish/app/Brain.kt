@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.util.Random
 
 /**
- * The AI macro's small neural net: 10 numbers about the minigame in, one number out = chance to HOLD in the next step.
+ * The AI macro's small neural net: 11 numbers about the minigame in, one number out = chance to HOLD in the next step.
  * It can start "pre-schooled" (copies a simple rule once, so it is not helpless) or from scratch, and then learns after
  * every attempt from its points (policy gradient). Its neurons are not fixed: before an attempt it may switch one
  * neuron off (or add a new one); if the attempt went not worse, the change stays, otherwise it is undone.
@@ -18,7 +18,7 @@ class Brain(initHid: Int) {
     }
 
     companion object {
-        const val NIN = 10
+        const val NIN = 11
         const val MAXH = 512
         const val MINH = 8
         /** A trial lasts this many real attempts: one attempt is too noisy to judge a neuron. */
@@ -45,29 +45,13 @@ class Brain(initHid: Int) {
             else if (eff > 0.15) 1.0 else if (eff < -0.15) 0.0 else x[7].toDouble()
         }
 
-        /** start: 0 = first lessons from the "new" rule, 1 = from the "old" rule, 2 = from scratch (random). */
+        /**
+         * A new brain. Since 2.2.8 the net is only a CORRECTION on top of the pulse controller (the same smooth control the
+         * normal macro uses), so it starts at zero correction and learns from there; no lessons from a teacher rule any more.
+         */
         fun pretrained(hid: Int, start: Int, seed: Long = 7L): Brain {
             val b = Brain(hid)
-            if (start == 2) return b
-            val r = Random(seed + 1)
-            val x = FloatArray(NIN)
-            for (it in 0 until 24000) {
-                x[0] = (r.nextDouble() * 2 - 1).toFloat()
-                x[1] = ((r.nextDouble() * 2 - 1) * 0.6).toFloat()
-                x[2] = ((r.nextDouble() * 2 - 1) * 0.3).toFloat()
-                val half = 0.15 + r.nextDouble() * 0.75
-                x[6] = half.toFloat()
-                val hf = half * 0.277
-                val free = Math.max(0.0, 1.0 - 2 * hf)
-                val l = r.nextDouble() * free
-                x[3] = l.toFloat()
-                x[4] = (free - l).toFloat()
-                x[5] = 1f
-                x[7] = if (r.nextBoolean()) 1f else 0f
-                val t = teacher(x, start)
-                val p = b.forward(x)
-                b.grad(x, t - p, 0.08f)
-            }
+            b.zeroOutputs(seed)
             return b
         }
 
@@ -105,6 +89,12 @@ class Brain(initHid: Int) {
                 b.attempts = j.optLong("attempts", 0L)
                 b.streak = j.optInt("streak", 0)
                 b.avgSecs = j.optDouble("avgSecs", 0.0)
+                if (!j.has("resid")) {
+                    // a brain of an older version learned to replace the controller (and drifted to "release"): its inputs
+                    // and neurons stay, the output weights restart at zero so that it learns as a correction
+                    b.zeroOutputs(13L)
+                    b.recentR = 0.0
+                }
                 val rb = j.optJSONArray("recentBy")
                 val sb2 = j.optJSONArray("seenBy")
                 for (q in 0 until 3) {
@@ -176,7 +166,17 @@ class Brain(initHid: Int) {
         return c + 1
     }
 
-    fun forward(x: FloatArray): Double {
+    /** Output weights to (almost) zero: the net then changes nothing at first. */
+    fun zeroOutputs(seed: Long) {
+        val r = Random(seed)
+        for (j in 0 until MAXH) w2[j] = ((r.nextDouble() - 0.5) * 0.1).toFloat()
+        b2 = 0f
+    }
+
+    fun forward(x: FloatArray): Double = 1.0 / (1.0 + Math.exp(-forwardZ(x)))
+
+    /** The net's own push (a logit): positive = hold, negative = release. */
+    fun forwardZ(x: FloatArray): Double {
         var z = b2.toDouble()
         for (j in 0 until MAXH) {
             if (!act[j]) {
@@ -190,7 +190,7 @@ class Brain(initHid: Int) {
             h[j] = t.toFloat()
             z += w2[j] * t
         }
-        return 1.0 / (1.0 + Math.exp(-z))
+        return z
     }
 
     /** One gradient-ascent step on the logit with the strength g (forward(x) is called here). */
@@ -258,7 +258,8 @@ class Brain(initHid: Int) {
 
     private val inNames = arrayOf(
         "где рыба относительно удочки", "скорость удочки", "скорость рыбы", "место слева", "место справа",
-        "видна ли рыба", "ширина удочки", "зажато ли сейчас", "где будет рыба через 0.3 с", "время с последнего переключения"
+        "видна ли рыба", "ширина удочки", "зажато ли сейчас", "где будет рыба через 0.3 с", "время с последнего переключения",
+        "что советует импульсное управление"
     )
 
     /** A short human description of what a neuron looks at and what it pushes to. */
@@ -375,6 +376,7 @@ class Brain(initHid: Int) {
                     src = q
                 }
                 // sometimes copy a random working neuron instead of the strongest one
+                if (best < 0.05f) src = -1 // nothing strong to copy yet: start the new neuron on its own
                 if (src >= 0 && rnd.nextDouble() < 0.5) {
                     val pk = rnd.nextInt(n)
                     var kk = 0
@@ -508,6 +510,7 @@ class Brain(initHid: Int) {
         j.put("attempts", attempts)
         j.put("streak", streak)
         j.put("avgSecs", avgSecs)
+        j.put("resid", true)
         j.put("recentBy", JSONArray().also { a -> for (v in recentBy) a.put(v) })
         j.put("seenBy", JSONArray().also { a -> for (v in seenBy) a.put(v) })
         return j

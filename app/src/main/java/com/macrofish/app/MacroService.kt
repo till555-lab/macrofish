@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.7-beta"
+        const val VERSION = "2.2.8-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -854,7 +854,8 @@ class MacroService : AccessibilityService() {
         sb.append("Время: ").append(Macros.fmtTime(ms / 1000L))
         if (ai != null) {
             sb.append("\nВес: ").append(Macros.fmtSize(ai.bytes))
-            sb.append("\nНейронов: ").append(ai.neurons).append(" из ").append(Brain.MAXH).append(" слотов (свободно ").append(Brain.MAXH - ai.neurons).append(")")
+            sb.append("\nНейронов занято: ").append(ai.neurons)
+            sb.append("\nНейронов свободно: ").append(Brain.MAXH - ai.neurons)
             sb.append("\nПопыток: ").append(ai.attempts)
             sb.append("\nТокены всего: ").append(ai.tokens)
             sb.append("\nТокены попытка: ").append(Math.round(tokLive))
