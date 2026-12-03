@@ -22,7 +22,8 @@ object Macros {
         val style: Int = 0,
         val attempts: Long = 0L,
         val bigOk: Boolean = false,
-        val tokens: Long = 0L
+        val tokens: Long = 0L,
+        val working: Long = 0L
     )
 
     fun dir(ctx: Context): File = File(ctx.filesDir, "macros").also { it.mkdirs() }
@@ -47,7 +48,8 @@ object Macros {
                 j.optBoolean("learning", true), f.length(),
                 c?.optLong("caught", 0L) ?: 0L, c?.optLong("lost", 0L) ?: 0L,
                 c?.optLong("lostOnPurpose", 0L) ?: 0L, wm, j.optInt("style", 0),
-                j.optJSONObject("brain")?.optLong("attempts", 0L) ?: 0L, j.optBoolean("bigOk", false), j.optLong("tokens", 0L)
+                j.optJSONObject("brain")?.optLong("attempts", 0L) ?: 0L, j.optBoolean("bigOk", false), j.optLong("tokens", 0L),
+                j.optLong("working", 0L)
             )
         } catch (_: Throwable) {
             null
@@ -104,6 +106,7 @@ object Macros {
         val b = Brain.pretrained(16, start)
         j.put("brain", b.toJson())
         j.put("neurons", b.neurons)
+        j.put("working", b.working)
         file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
         return get(ctx, id)
     }
@@ -125,6 +128,7 @@ object Macros {
             val b = (if (bj != null) Brain.fromJson(bj) else null) ?: Brain.pretrained(16, j.optInt("style", 0)).also {
                 j.put("brain", it.toJson())
                 j.put("neurons", it.neurons)
+                j.put("working", it.working)
                 f.writeText(j.toString(), Charsets.UTF_8)
             }
             b
@@ -140,6 +144,7 @@ object Macros {
             val j = JSONObject(f.readText(Charsets.UTF_8))
             j.put("brain", b.toJson())
             j.put("neurons", b.neurons)
+            j.put("working", b.working)
             f.writeText(j.toString(), Charsets.UTF_8)
         } catch (_: Throwable) {
         }
@@ -213,7 +218,7 @@ object Macros {
                 big += Math.abs(b.w2[k])
                 n++
             }
-            "Нейронов (включённых): " + b.neurons + " из " + Brain.MAXH + "\nПопыток обучения: " + b.attempts +
+            "Нейронов (включённых): " + b.neurons + " (рабочих " + b.working + ") из " + Brain.MAXH + "\nПопыток обучения: " + b.attempts +
                 "\nПроигрышей подряд сейчас: " + b.streak + "\nСредние очки за попытку: " + Math.round(b.baseR) +
                 "\nСредняя «сила» выходных связей: " + String.format(java.util.Locale.US, "%.2f", if (n > 0) big / n else 0.0) +
                 "\nСтиль нажатий: " + (if (j.optInt("style", 0) == 1) "старые" else "новые") +

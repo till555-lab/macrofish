@@ -5,7 +5,7 @@ import org.json.JSONObject
 import java.util.Random
 
 /**
- * The AI macro's small neural net: 8 numbers about the minigame in, one number out = chance to HOLD in the next step.
+ * The AI macro's small neural net: 10 numbers about the minigame in, one number out = chance to HOLD in the next step.
  * It can start "pre-schooled" (copies a simple rule once, so it is not helpless) or from scratch, and then learns after
  * every attempt from its points (policy gradient). Its neurons are not fixed: before an attempt it may switch one
  * neuron off (or add a new one); if the attempt went not worse, the change stays, otherwise it is undone.
@@ -18,9 +18,11 @@ class Brain(initHid: Int) {
     }
 
     companion object {
-        const val NIN = 8
+        const val NIN = 10
         const val MAXH = 64
         const val MINH = 8
+        /** A trial lasts this many real attempts: one attempt is too noisy to judge a neuron. */
+        const val TRIAL_LEN = 3
         var lrScale = 2.0f
         var gamma = 0.8
 
@@ -30,7 +32,8 @@ class Brain(initHid: Int) {
         fun sharpen(p: Double): Double {
             val q = clamp(p, 0.001, 0.999)
             val z = Math.log(q / (1.0 - q)) * 2.0
-            return 1.0 / (1.0 + Math.exp(-z))
+            // never fully sure: at least a 3 % chance of the other choice, so it keeps trying new things
+            return clamp(1.0 / (1.0 + Math.exp(-z)), 0.03, 0.97)
         }
 
         /** Teacher rule used for the first lessons. style 0 = "new" (soft), 1 = "old" (hold / release). */
@@ -75,7 +78,13 @@ class Brain(initHid: Int) {
                 val a3 = j.getJSONArray("w2")
                 val n = a2.length()
                 val b = Brain(0)
-                for (i in 0 until Math.min(a1.length(), b.w1.size)) b.w1[i] = a1.getDouble(i).toFloat()
+                val oldN = if (a1.length() > 0 && a1.length() % MAXH == 0) a1.length() / MAXH else NIN
+                for (jn in 0 until MAXH) {
+                    for (i in 0 until NIN) {
+                        // inputs that did not exist in the older brain start at 0 (they change nothing until learned)
+                        b.w1[jn * NIN + i] = if (i < oldN) a1.getDouble(jn * oldN + i).toFloat() else 0f
+                    }
+                }
                 for (i in 0 until Math.min(n, MAXH)) b.b1[i] = a2.getDouble(i).toFloat()
                 for (i in 0 until Math.min(a3.length(), MAXH)) b.w2[i] = a3.getDouble(i).toFloat()
                 b.b2 = j.getDouble("b2").toFloat()
@@ -93,6 +102,7 @@ class Brain(initHid: Int) {
                 b.varR = j.optDouble("varR", 25.0)
                 b.attempts = j.optLong("attempts", 0L)
                 b.streak = j.optInt("streak", 0)
+                b.avgSecs = j.optDouble("avgSecs", 0.0)
                 b
             } catch (_: Throwable) {
                 null
@@ -114,6 +124,8 @@ class Brain(initHid: Int) {
     var attempts = 0L
     /** Attempts lost in a row (the penalty grows with it). */
     var streak = 0
+    /** Fast average of how many seconds a caught fish took (for the "faster than usual" bonus). 0 = not known yet. */
+    var avgSecs = 0.0
     private val h = FloatArray(MAXH)
 
     /** What the last neuron trial was and how it ended (for the thoughts file). */
@@ -122,6 +134,11 @@ class Brain(initHid: Int) {
     private var trialIdx = -1
     private var trialKind = 0 // 0 none, 1 neuron switched off, 2 neuron added
     private var trialBase = 0.0
+    private var trialSrc = -1
+    private var trialSrcW2 = 0f
+    private var trialN = 0
+    private var trialSum = 0.0
+
 
     init {
         val r = Random(11)
@@ -138,6 +155,13 @@ class Brain(initHid: Int) {
     val neurons: Int get() {
         var c = 0
         for (j in 0 until MAXH) if (act[j]) c++
+        return c + 1
+    }
+
+    /** Neurons that really change the answer (the output weight is not close to zero), plus the bias. */
+    val working: Int get() {
+        var c = 0
+        for (j in 0 until MAXH) if (act[j] && Math.abs(w2[j]) > 0.15f) c++
         return c + 1
     }
 
@@ -217,14 +241,15 @@ class Brain(initHid: Int) {
         return c
     }
 
-    /** Before an attempt: sometimes try the game without one neuron, or with a new one. */
+    /** Before an attempt: sometimes try the game without one neuron, or with a new one (a trial goes on for several attempts). */
     fun beginTrial(rnd: Random) {
-        cancelTrial()
+        if (trialKind != 0) return // the running trial goes on
         lastTrialNote = ""
         if (attempts < 3) return
         val roll = rnd.nextDouble()
         val n = activeCount()
-        if (roll < 0.40 && n > MINH) {
+        if (roll < 0.30 && n > MINH) {
+            // switch off: a neuron that hardly matters is the likeliest pick, but any can be tried
             val pick = rnd.nextInt(n)
             var k = 0
             for (j in 0 until MAXH) if (act[j]) {
@@ -238,8 +263,10 @@ class Brain(initHid: Int) {
                 act[trialIdx] = false
                 trialKind = 1
                 trialBase = recentR
+                trialN = 0
+                trialSum = 0.0
             }
-        } else if (roll < 0.80 && n < MAXH) {
+        } else if (roll < 0.85 && n < MAXH) {
             val free = MAXH - n
             val pick = rnd.nextInt(free)
             var k = 0
@@ -252,23 +279,70 @@ class Brain(initHid: Int) {
             }
             if (trialIdx >= 0) {
                 val j = trialIdx
-                for (i in 0 until NIN) w1[j * NIN + i] = ((rnd.nextDouble() - 0.5) * 0.8).toFloat()
-                b1[j] = 0f
-                w2[j] = ((rnd.nextDouble() - 0.5) * 0.2).toFloat()
+                // a new neuron is a COPY of a working one (its output weight is shared half and half), so at the start
+                // nothing changes, and a little noise lets the copy slowly turn into something new
+                var src = -1
+                var best = 0f
+                for (q in 0 until MAXH) if (act[q] && q != j && Math.abs(w2[q]) > best) {
+                    best = Math.abs(w2[q])
+                    src = q
+                }
+                // sometimes copy a random working neuron instead of the strongest one
+                if (src >= 0 && rnd.nextDouble() < 0.5) {
+                    val pk = rnd.nextInt(n)
+                    var kk = 0
+                    for (q in 0 until MAXH) if (act[q]) {
+                        if (kk == pk) {
+                            if (Math.abs(w2[q]) > 0.2f) src = q
+                            break
+                        }
+                        kk++
+                    }
+                }
+                if (src >= 0) {
+                    for (i in 0 until NIN) w1[j * NIN + i] = w1[src * NIN + i] + ((rnd.nextDouble() - 0.5) * 0.3).toFloat()
+                    b1[j] = b1[src] + ((rnd.nextDouble() - 0.5) * 0.2).toFloat()
+                    trialSrc = src
+                    trialSrcW2 = w2[src]
+                    w2[j] = w2[src] * 0.5f
+                    w2[src] = w2[src] * 0.5f
+                } else {
+                    for (i in 0 until NIN) w1[j * NIN + i] = ((rnd.nextDouble() - 0.5) * 1.6).toFloat()
+                    b1[j] = 0f
+                    w2[j] = ((rnd.nextDouble() - 0.5) * 1.0).toFloat()
+                    trialSrc = -1
+                }
                 act[j] = true
                 trialKind = 2
                 trialBase = recentR
+                trialN = 0
+                trialSum = 0.0
             }
         }
     }
 
-    /** The attempt is over with points r: keep the change if it was not worse, otherwise bring things back. */
+    private fun undoAdd() {
+        val j = trialIdx
+        if (j >= 0) act[j] = false
+        if (trialSrc >= 0) w2[trialSrc] = trialSrcW2
+        trialSrc = -1
+    }
+
+    /** The attempt is over with points r: after several attempts keep the change if it was not worse, otherwise bring things back. */
     fun endTrial(r: Double) {
         if (trialKind == 0 || trialIdx < 0) return
-        // taking a neuron away must not make it worse at all; adding one may cost a little noise
-        val notWorse = if (trialKind == 1) r >= trialBase - 1.0 else r >= trialBase - 1.5
+        trialSum += r
+        trialN++
         val j = trialIdx
-        val pts = " (очки " + Math.round(r) + ", обычно " + Math.round(trialBase) + ")"
+        if (trialN < TRIAL_LEN) {
+            lastTrialNote = (if (trialKind == 1) "проба: нейрон №" + j + " выключен" else "проба: добавлен нейрон №" + j) +
+                ", попытка " + trialN + " из " + TRIAL_LEN
+            return
+        }
+        val mean = trialSum / trialN
+        // taking a neuron away must not make it worse; adding one may cost a little noise
+        val notWorse = if (trialKind == 1) mean >= trialBase - 1.5 else mean >= trialBase - 2.0
+        val pts = " (очки в среднем " + Math.round(mean) + ", обычно " + Math.round(trialBase) + ", попыток " + trialN + ")"
         if (trialKind == 1) {
             if (!notWorse) {
                 act[j] = true // it was needed: put it back
@@ -279,20 +353,31 @@ class Brain(initHid: Int) {
             }
         } else if (trialKind == 2) {
             if (!notWorse) {
-                act[j] = false
+                undoAdd()
                 lastTrialNote = "добавил нейрон №" + j + ", стало хуже, убрал" + pts
-            } else lastTrialNote = "добавил нейрон №" + j + ", не хуже, оставил" + pts
+            } else lastTrialNote = "добавил нейрон №" + j + " (копия нейрона №" + trialSrc + "), не хуже, оставил" + pts
         }
         trialKind = 0
         trialIdx = -1
+        trialSrc = -1
+        trialN = 0
+        trialSum = 0.0
     }
 
-    /** The attempt did not count (not a real minigame): undo the trial. */
+    /** The attempt did not count (not a real minigame): a trial that has not counted anything yet is undone, a running one just waits. */
     fun cancelTrial() {
+        if (trialKind == 0) return
+        if (trialN > 0) return
         if (trialKind == 1 && trialIdx >= 0) act[trialIdx] = true
-        if (trialKind == 2 && trialIdx >= 0) act[trialIdx] = false
+        if (trialKind == 2 && trialIdx >= 0) undoAdd()
         trialKind = 0
         trialIdx = -1
+        trialSrc = -1
+    }
+
+    /** Called by the engine when the AI stops for good (the trial is left in its current state, it is saved with the brain). */
+    fun finishTrialNow() {
+        cancelTrial()
     }
 
     fun toJson(): JSONObject {
@@ -312,6 +397,7 @@ class Brain(initHid: Int) {
         j.put("varR", varR)
         j.put("attempts", attempts)
         j.put("streak", streak)
+        j.put("avgSecs", avgSecs)
         return j
     }
 }

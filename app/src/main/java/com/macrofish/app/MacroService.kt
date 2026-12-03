@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.5-beta"
+        const val VERSION = "2.2.6-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -514,6 +514,8 @@ class MacroService : AccessibilityService() {
     // ---- "what the macro sees" dots over the bar ----
     fun autoCast(): Boolean = prefs.getBoolean("autoCast", true)
     fun autoShake(): Boolean = prefs.getBoolean("autoShake", true)
+    /** Simple mode: cast, look for SHAKE, recast; the minigame is looked for only after a SHAKE was pressed. */
+    fun simpleMode(): Boolean = prefs.getBoolean("simpleMode", false)
     fun noRecord(): Boolean = prefs.getBoolean("noRec", false)
     fun harpoonOn(): Boolean = prefs.getBoolean("harpoon", false)
     fun autoMini(): Boolean = prefs.getBoolean("autoMini", true) && !noRecord()
@@ -852,7 +854,7 @@ class MacroService : AccessibilityService() {
         sb.append("Время: ").append(Macros.fmtTime(ms / 1000L))
         if (ai != null) {
             sb.append("\nВес: ").append(Macros.fmtSize(ai.bytes))
-            sb.append("\nНейронов: ").append(ai.neurons)
+            sb.append("\nНейронов: ").append(ai.neurons).append(" (рабочих ").append(ai.working).append(")")
             sb.append("\nПопыток: ").append(ai.attempts)
             sb.append("\nТокены всего: ").append(ai.tokens)
             sb.append("\nТокены попытка: ").append(Math.round(tokLive))
@@ -1194,6 +1196,10 @@ class MacroService : AccessibilityService() {
             })
             col.addView(btn("Авто-ловля рыбы: " + if (autoMini()) "да" else "нет", grey) {
                 prefs.edit().putBoolean("autoMini", !autoMini()).apply()
+                openPanel()
+            })
+            col.addView(btn("Простой режим (без проверок мини-игры): " + if (simpleMode()) "да" else "нет", grey) {
+                prefs.edit().putBoolean("simpleMode", !simpleMode()).apply()
                 openPanel()
             })
         }

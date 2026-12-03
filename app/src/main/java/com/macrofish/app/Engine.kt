@@ -46,6 +46,10 @@ class Engine(private val svc: MacroService) {
     private var fvN = 0
     private var lastFxQShown = false
     private var unkN = 0
+    private var betterNote = 0.0
+    private var calmNext = false
+    private var invIgnoreUntil = 0L
+    private var invOkFrames = 0
 
     fun requestReset() {
         resetFlag = true
@@ -293,7 +297,7 @@ class Engine(private val svc: MacroService) {
     /** 0 = nothing known (rod in hand: cast), 1 = reel minigame is on, 2 = SHAKE is on screen (rod is cast). */
     private fun detect(proj: FrameSource): Int {
         proj.next()
-        if (now() >= falseMiniUntil && proj.withFrame { Vision.miniActive(it) } == true) return 1
+        if (!svc.simpleMode() && now() >= falseMiniUntil && proj.withFrame { Vision.miniActive(it) } == true) return 1
         val bmp = proj.withFrame { it.toBitmap(0.45f) } ?: return 0
         val p = Ocr.findShake(bmp)
         bmp.recycle()
@@ -332,6 +336,10 @@ class Engine(private val svc: MacroService) {
         var weakX = -100f
         var weakY = -100f
         var invTaps = 0
+        val simple = svc.simpleMode()
+        // right after a reset / in the simple mode: wait longer for the bite before tapping along the bait line
+        val walkAfter = if (simple || calmNext) 9000L else 0L
+        calmNext = false
         var miniStreak = 0
         var step = 0
         var lastStepAt = 0L
@@ -346,7 +354,7 @@ class Engine(private val svc: MacroService) {
             val obs = proj.withFrame { Vision.observe(it) }
             if (resetFlag) return false
             dotsTick(proj)
-            if (act(obs)) {
+            if (act(obs) && (!simple || shakes > 0)) {
                 if (++miniStreak >= 2) return true
             } else {
                 miniStreak = 0
@@ -357,19 +365,31 @@ class Engine(private val svc: MacroService) {
                 nap(80)
                 continue
             }
-            // an inventory opened by a stray tap: close it with the red X (give up if it will not close)
-            val inv = proj.withFrame { Vision.inventoryOpen(it) }
-            if (inv == true) {
-                invTaps++
-                if (invTaps > 3) {
-                    svc.toast("Инвентарь открыт и не закрывается крестиком. Макрос остановлен.")
-                    running = false
-                    return false
+            // an inventory opened by a stray tap: it dims the whole screen. Close it with the red X; if it does not close,
+            // that was a false alarm (a red thing in the corner): ignore the check for a minute and go on
+            if (now() >= invIgnoreUntil) {
+                val inv = proj.withFrame { Vision.inventoryOpen(it) }
+                if (inv == true) {
+                    invOkFrames++
+                    if (invOkFrames >= 2) {
+                        invTaps++
+                        if (invTaps > 3) {
+                            invIgnoreUntil = now() + 60_000
+                            invTaps = 0
+                            invOkFrames = 0
+                            mistakes.add("  инвентарь не закрылся крестиком: считаю ложной тревогой, минуту не проверяю")
+                            continue
+                        }
+                        svc.tap(proj.w * 0.796f + jit(6), proj.h * 0.301f + jit(6), rr(50, 90).toLong())
+                        pause(500, 800)
+                        invOkFrames = 0
+                        continue
+                    }
+                    nap(60)
+                    continue
                 }
-                svc.tap(proj.w * 0.796f + jit(6), proj.h * 0.301f + jit(6), rr(50, 90).toLong())
-                pause(500, 800)
-                continue
             }
+            invOkFrames = 0
             invTaps = 0
             // every third miss look closer (bigger picture, slower but sharper)
             val scale = if (miss % 3 == 2) 0.75f else 0.45f
@@ -421,7 +441,7 @@ class Engine(private val svc: MacroService) {
             if (shakes > 0 && now() - lastSeen > 6500) return false
             // not found: walk along the allowed bait line in small steps, checking after each one
             val quiet = shakes == 0 || now() - lastSeen > 3500
-            if (miss >= 10 && quiet && now() - lastStepAt > 500) {
+            if (miss >= 10 && quiet && now() - t0 > walkAfter && now() - lastStepAt > 500) {
                 svc.status("SHAKE не нашёл: шаг по строке наживки")
                 val q = pts[step % pts.size]
                 svc.tap(proj.w * q[0] + jit(4), proj.h * q[1] + jit(4), rr(45, 95).toLong())
@@ -452,6 +472,7 @@ class Engine(private val svc: MacroService) {
         nDn = 0
         cam.clear()
         falseMiniUntil = now() + 5000
+        calmNext = true
         nap(500)
         if (svc.camOn()) {
             lastCamAt = now()
@@ -607,10 +628,18 @@ class Engine(private val svc: MacroService) {
         val zone = attemptZone.toDouble().coerceIn(-6.0, 6.0)
         val clicks = Math.min(8.0, attemptClicks * 0.15)
         var r: Double
+        betterNote = 0.0
         if (caught) {
             b.streak = 0
             val speed = 20.0 * (1.0 - attemptSecs / 30.0).coerceIn(0.0, 1.0)
-            r = Math.max(5.0, 10.0 + speed + prog + zone - clicks)
+            // a bonus for beating its own usual time: it is rewarded for getting better, never punished for a slow one
+            var better = 0.0
+            if (b.avgSecs > 0.0 && attemptSecs < b.avgSecs) {
+                better = 10.0 * ((b.avgSecs - attemptSecs) / b.avgSecs).coerceIn(0.0, 0.5)
+            }
+            b.avgSecs = if (b.avgSecs <= 0.0) attemptSecs else 0.8 * b.avgSecs + 0.2 * attemptSecs
+            betterNote = if (better >= 0.5) better else 0.0
+            r = Math.max(5.0, 10.0 + speed + better + prog + zone - clicks)
         } else {
             b.streak = Math.min(b.streak + 1, 4)
             r = Math.min(-5.0, -10.0 * b.streak + prog + zone - clicks)
@@ -632,9 +661,10 @@ class Engine(private val svc: MacroService) {
         sb.append(", шагов ").append(stepsN).append(", переключений ").append(attemptClicks)
         sb.append(", прогресс ").append(Math.round(attemptMaxProg * 100)).append("%")
         sb.append(", рыбы не видно ").append(Math.round(unseenPct)).append("% времени (").append(unseenBouts).append(" раз)")
-        sb.append(", нейронов ").append(b.neurons)
+        sb.append(", нейронов ").append(b.neurons).append(" (рабочих ").append(b.working).append(")")
         if (halfN > 0) sb.append(", удочка ~").append(Math.round(100 * halfSum / halfN * 2)).append("% дорожки")
         if (fvN > 0) sb.append(", рыба ~").append(String.format(java.util.Locale.US, "%.2f", fvSum / fvN)).append(" дорожки/с")
+        if (betterNote > 0.0) sb.append(", быстрее обычного +").append(Math.round(betterNote))
         if (trialNote.isNotEmpty()) sb.append(". Проба: ").append(trialNote)
         if (unseenPct > 25) sb.append(". Думаю: рыба часто пропадает (возможно, прячется внутри удочки), играю по догадке")
         if (attemptClicks > attemptSecs * 3.5) sb.append(". Думаю: слишком много переключений, нужно тыкать реже")
@@ -720,6 +750,7 @@ class Engine(private val svc: MacroService) {
         var aiX: FloatArray? = null
         var aiP = 0.5
         var aiLast = false
+        var aiSwitchT = t0
         var lastFxQ = false
         if (aiB != null && aiLearning) aiB.beginTrial(rnd)
         while (alive() && !resetFlag && now() - t0 < 90_000) {
@@ -935,7 +966,7 @@ class Engine(private val svc: MacroService) {
                 }
                 if (aiB != null && known) {
                     aiD = Math.abs(fx - c) / bars.half
-                    // the AI macro: the net decides (hold chance), 8 numbers about the situation
+                    // the AI macro: the net decides (hold chance), 10 numbers about the situation
                     val tw = (trackR - trackL).toDouble()
                     val x = FloatArray(Brain.NIN)
                     x[0] = Brain.clamp((fx - c) / bars.half / 4.0, -1.0, 1.0).toFloat()
@@ -946,6 +977,10 @@ class Engine(private val svc: MacroService) {
                     x[5] = if (seenNow) 1f else 0f
                     x[6] = Brain.clamp(bars.half / (0.1 * proj.w), 0.0, 2.0).toFloat()
                     x[7] = if (aiLast) 1f else 0f
+                    // where the rod will be vs the fish in about 0.3 s (to brake before the fish instead of flying past it)
+                    x[8] = Brain.clamp((fx + fishV * 0.3 - (c + vel * 0.3)) / bars.half / 4.0, -1.0, 1.0).toFloat()
+                    // how long ago the last switch hold/release was (0 = just now, 1 = a second or more)
+                    x[9] = ((t - aiSwitchT) / 1000.0).coerceIn(0.0, 1.0).toFloat()
                     aiX = x
                     aiP = if (aiLearning) Brain.sharpen(aiB.forward(x)) else aiB.forward(x)
                     pulseF = aiP
@@ -1031,7 +1066,10 @@ class Engine(private val svc: MacroService) {
                         prevSwitch = slotHold != aiLast
                         prevInRod = aiD < 1.0
                         attemptSteps++
-                        if (slotHold != aiLast) attemptClicks++
+                        if (slotHold != aiLast) {
+                            attemptClicks++
+                            aiSwitchT = t
+                        }
                         aiLast = slotHold
                     } else {
                         acc += pulseF

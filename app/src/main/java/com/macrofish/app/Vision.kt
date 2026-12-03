@@ -370,6 +370,10 @@ object Vision {
         val x1 = (0.820 * f.w).toInt()
         val y0 = (0.262 * f.h).toInt()
         val y1 = (0.342 * f.h).toInt()
+        val xm = (x0 + x1) / 2
+        val ym = (y0 + y1) / 2
+        val q = IntArray(4)
+        val qn = IntArray(4)
         var red = 0
         var n = 0
         var y = y0
@@ -379,13 +383,22 @@ object Vision {
                 val r = f.r(x, y)
                 val g = f.g(x, y)
                 val b = f.b(x, y)
-                if (r > 55 && r > g + 50 && r > b + 40) red++
+                val k = (if (x >= xm) 1 else 0) + (if (y >= ym) 2 else 0)
+                qn[k]++
+                if (r > 55 && r > g + 50 && r > b + 40) {
+                    red++
+                    q[k]++
+                }
                 n++
                 x += 3
             }
             y += 3
         }
-        return n > 0 && red.toDouble() / n > 0.07
+        if (n == 0 || red.toDouble() / n <= 0.07) return false
+        // the red frame with its X reaches all four corners of the box; a single red thing (a fish, an item) does not
+        var corners = 0
+        for (k in 0 until 4) if (qn[k] > 0 && q[k].toDouble() / qn[k] > 0.03) corners++
+        return corners >= 3
     }
 
     /** Vertical cast power bar next to the character: white fill all the way up means full power. */
@@ -444,6 +457,8 @@ object Ocr {
         if (t == "SHARE") return 1
         if (t.length == 5 && (t.substring(0, 4) == "SHAK" || t.substring(1) == "HAKE")) return 1
         if (t == "SHAK" || t == "HAK") return 1
+        // only a part of the word is visible (2-3 letters covered, or the bottom half): weak, needs the round button around it
+        if (t == "SHA" || t == "AKE" || t == "SHK" || t == "HAKE" || t == "SAKE" || t == "SHAE" || t == "HAE") return 1
         return 0
     }
 
