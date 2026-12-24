@@ -95,6 +95,9 @@ class Brain(initHid: Int) {
                     b.zeroOutputs(13L)
                     b.recentR = 0.0
                 }
+                b.bestRate = j.optDouble("bestRate", 0.0)
+                val hs = j.optString("hist", "")
+                for (ch in hs) b.hist.add(ch == '1')
                 val rb = j.optJSONArray("recentBy")
                 val sb2 = j.optJSONArray("seenBy")
                 for (q in 0 until 3) {
@@ -126,6 +129,30 @@ class Brain(initHid: Int) {
     var avgSecs = 0.0
     /** Fast average of points per rod size (0 = narrow, 1 = medium, 2 = wide): a neuron trial is judged against the SAME rod size. */
     val recentBy = DoubleArray(3)
+    /** The last results (true = caught), newest last, at most 20. */
+    val hist = ArrayList<Boolean>()
+    /** The best share of catches over 20 attempts seen so far (the champion's score). */
+    var bestRate = 0.0
+    fun pushResult(caught: Boolean) {
+        hist.add(caught)
+        while (hist.size > 20) hist.removeAt(0)
+    }
+    fun rate20(): Double = if (hist.size < 20) -1.0 else hist.count { it }.toDouble() / hist.size
+    /** Takes all the weights of another brain (the champion) but keeps its own statistics. */
+    fun copyFrom(o: Brain) {
+        System.arraycopy(o.w1, 0, w1, 0, w1.size)
+        System.arraycopy(o.b1, 0, b1, 0, b1.size)
+        System.arraycopy(o.w2, 0, w2, 0, w2.size)
+        System.arraycopy(o.act, 0, act, 0, act.size)
+        b2 = o.b2
+        trialKind = 0
+        trialIdx = -1
+        trialSrc = -1
+        trialN = 0
+        trialSum = 0.0
+        mutIdx.clear()
+        hist.clear()
+    }
     val seenBy = IntArray(3)
     private val h = FloatArray(MAXH)
 
@@ -246,7 +273,7 @@ class Brain(initHid: Int) {
             val adv = clamp((g[t] - baseG) / sd, -3.0, 3.0)
             val k = adv * 40.0 / n
             if (Math.abs(k) < 1e-9) continue
-            grad(steps[t].x, ((if (steps[t].a) 1.0 else 0.0) - steps[t].p) * k, 0.01f * lrScale)
+            grad(steps[t].x, ((if (steps[t].a) 1.0 else 0.0) - steps[t].p) * k, 0.005f * lrScale)
         }
     }
 
@@ -295,7 +322,10 @@ class Brain(initHid: Int) {
         if (trialKind != 0) return // the running trial goes on
         lastTrialNote = ""
         if (attempts < 3) return
-        val roll = rnd.nextDouble()
+        var roll = rnd.nextDouble()
+        // a mutation only while it is going well: at least 3 catches in the last 5 attempts
+        val last5 = hist.takeLast(5)
+        if (roll >= 0.65 && last5.size >= 5 && last5.count { it } < 3) roll = rnd.nextDouble() * 0.65
         val n = activeCount()
         trialNew = ""
         if (roll >= 0.65 && n > 0) {
@@ -511,6 +541,8 @@ class Brain(initHid: Int) {
         j.put("streak", streak)
         j.put("avgSecs", avgSecs)
         j.put("resid", true)
+        j.put("bestRate", bestRate)
+        j.put("hist", hist.joinToString("") { if (it) "1" else "0" })
         j.put("recentBy", JSONArray().also { a -> for (v in recentBy) a.put(v) })
         j.put("seenBy", JSONArray().also { a -> for (v in seenBy) a.put(v) })
         return j

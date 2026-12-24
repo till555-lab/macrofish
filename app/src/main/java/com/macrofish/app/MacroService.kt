@@ -47,7 +47,7 @@ class MacroService : AccessibilityService() {
         @Volatile
         var instance: MacroService? = null
         const val ROBLOX = "com.roblox.client"
-        const val VERSION = "2.2.8-beta"
+        const val VERSION = "2.2.9-beta"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -64,7 +64,7 @@ class MacroService : AccessibilityService() {
 
     /** After "Выйти": no button comes back until the app is opened again. */
     @Volatile
-    private var exited = true // asleep until he presses "Запустить" in the app
+    var exited = true // asleep until he presses "Запустить" in the app
 
     private var bubble: View? = null
     private var panel: View? = null
@@ -1208,6 +1208,7 @@ class MacroService : AccessibilityService() {
             prefs.edit().putBoolean("pulse", !pulseOn()).apply()
             openPanel()
         })
+        cur.addView(btn("Проверить Enter (клавиатура)", grey) { testEnter() })
         cur.addView(btn("Показывать, что видит макрос: " + if (dbgOn()) "да" else "нет", grey) {
             prefs.edit().putBoolean("dbg", !dbgOn()).apply()
             if (dbgOn()) say("Жёлтые: края дорожки. Зелёные: края удочки. Голубая: центр удочки. Красная: рыба.") else clearDebug()
@@ -1672,6 +1673,31 @@ class MacroService : AccessibilityService() {
             panel = sv
             panelSv = sv
         }
+    }
+
+    /** Tries to send the Enter key like a keyboard (the system command "input keyevent 66"). Only reports what happened. */
+    private fun testEnter() {
+        say("Проверяю Enter через системную команду. Открой Roblox, где SHAKE: через 5 секунд будет попытка.")
+        Thread {
+            try {
+                Thread.sleep(5000)
+                val p = Runtime.getRuntime().exec(arrayOf("input", "keyevent", "66"))
+                val done = p.waitFor(4, java.util.concurrent.TimeUnit.SECONDS)
+                val code = if (done) p.exitValue() else -1
+                val err = try {
+                    p.errorStream.bufferedReader().readText().trim().take(120)
+                } catch (_: Throwable) {
+                    ""
+                }
+                val msg = if (done && code == 0 && err.isEmpty()) "Enter отправлен без ошибки. Если SHAKE нажался, это работает."
+                else "Enter не отправился (код " + code + "). " + (if (err.isNotEmpty()) err else "обычному приложению это запрещено; нужен Shizuku или ADB по Wi-Fi.")
+                android.os.Handler(android.os.Looper.getMainLooper()).post { say(msg) }
+            } catch (e: Throwable) {
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    say("Enter не отправился: " + (e.message ?: "ошибка") + ". Нужен Shizuku или ADB по Wi-Fi.")
+                }
+            }
+        }.start()
     }
 
     private fun openManager() {

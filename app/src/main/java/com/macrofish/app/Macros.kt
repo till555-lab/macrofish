@@ -30,6 +30,36 @@ object Macros {
 
     fun file(ctx: Context, id: String): File = File(dir(ctx), "$id.json")
 
+    /** Writes through a temporary file and renames it, so nobody can ever read a half-written macro file. */
+    @Synchronized
+    fun atomicWrite(f: File, text: String) {
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        tmp.writeText(text, Charsets.UTF_8)
+        if (!tmp.renameTo(f)) {
+            f.writeText(text, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+
+    private fun champFile(ctx: Context, id: String): File = File(dir(ctx), "$id.champ")
+
+    /** The best brain so far (by catches in the last 20 attempts). */
+    fun saveChampion(ctx: Context, id: String, b: Brain) {
+        try {
+            atomicWrite(champFile(ctx, id), b.toJson().toString())
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun loadChampion(ctx: Context, id: String): Brain? {
+        return try {
+            val f = champFile(ctx, id)
+            if (!f.exists()) null else Brain.fromJson(JSONObject(f.readText(Charsets.UTF_8)))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun newId(ctx: Context): String {
         val r = Random()
         while (true) {
@@ -107,7 +137,7 @@ object Macros {
         j.put("brain", b.toJson())
         j.put("neurons", b.neurons)
         j.put("working", b.working)
-        file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(file(ctx, id), j.toString())
         return get(ctx, id)
     }
 
@@ -116,7 +146,7 @@ object Macros {
         if (!f.exists()) return
         val j = JSONObject(f.readText(Charsets.UTF_8))
         j.put("style", style)
-        f.writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(f, j.toString())
     }
 
     /** The macro's brain; macros made without one (2.1) get a pre-schooled brain now. */
@@ -129,7 +159,7 @@ object Macros {
                 j.put("brain", it.toJson())
                 j.put("neurons", it.neurons)
                 j.put("working", it.working)
-                f.writeText(j.toString(), Charsets.UTF_8)
+                atomicWrite(f, j.toString())
             }
             b
         } catch (_: Throwable) {
@@ -145,7 +175,7 @@ object Macros {
             j.put("brain", b.toJson())
             j.put("neurons", b.neurons)
             j.put("working", b.working)
-            f.writeText(j.toString(), Charsets.UTF_8)
+            atomicWrite(f, j.toString())
         } catch (_: Throwable) {
         }
     }
@@ -158,7 +188,7 @@ object Macros {
         j.put("name", uniqueName(ctx, name))
         j.put("created", System.currentTimeMillis())
         val id = newId(ctx)
-        file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(file(ctx, id), j.toString())
         return get(ctx, id)
     }
 
@@ -242,6 +272,7 @@ object Macros {
     fun delete(ctx: Context, id: String) {
         for (k in listOf("info", "errors", "attempts")) noteFile(ctx, id, k).delete()
         file(ctx, id).delete()
+        champFile(ctx, id).delete()
     }
 
     /** Adds fish counts and working time (ms) to a macro file. */
@@ -257,7 +288,7 @@ object Macros {
         val wm = j.optLong("workMs", j.optLong("learnSec", 0L) * 1000L) + ms
         j.put("workMs", wm)
         j.put("learnSec", wm / 1000L)
-        f.writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(f, j.toString())
     }
 
     const val BIG = 100L * 1024L * 1024L
@@ -268,7 +299,7 @@ object Macros {
         if (!f.exists()) return
         val j = JSONObject(f.readText(Charsets.UTF_8))
         j.put("tokens", j.optLong("tokens", 0L) + t)
-        f.writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(f, j.toString())
     }
 
     /** kind: "info" (thoughts), "errors" (mistakes it noticed), "attempts" (one line per attempt). */
@@ -294,7 +325,7 @@ object Macros {
         if (!f.exists()) return
         val j = JSONObject(f.readText(Charsets.UTF_8))
         j.put("learning", false)
-        f.writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(f, j.toString())
     }
 
     fun setLearning(ctx: Context, id: String, on: Boolean) {
@@ -303,7 +334,7 @@ object Macros {
         val j = JSONObject(f.readText(Charsets.UTF_8))
         j.put("learning", on)
         if (on && f.length() >= BIG) j.put("bigOk", true) // he allowed learning past 100 MB
-        f.writeText(j.toString(), Charsets.UTF_8)
+        atomicWrite(f, j.toString())
     }
 
     /** Takes the text of an imported file (json). Returns the new macro or null if it is not a macro file. */
@@ -314,7 +345,7 @@ object Macros {
             if (name.isEmpty()) return null
             j.put("name", uniqueName(ctx, name))
             val id = newId(ctx)
-            file(ctx, id).writeText(j.toString(), Charsets.UTF_8)
+            atomicWrite(file(ctx, id), j.toString())
             get(ctx, id)
         } catch (_: Throwable) {
             null

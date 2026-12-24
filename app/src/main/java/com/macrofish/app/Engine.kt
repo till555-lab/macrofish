@@ -298,11 +298,13 @@ class Engine(private val svc: MacroService) {
     /** 0 = nothing known (rod in hand: cast), 1 = reel minigame is on, 2 = SHAKE is on screen (rod is cast). */
     private fun detect(proj: FrameSource): Int {
         proj.next()
-        if (!svc.simpleMode() && now() >= falseMiniUntil && proj.withFrame { Vision.miniActive(it) } == true) return 1
+        // SHAKE first: if it is on the screen, that is what has to be pressed, whatever looks like a minigame
         val bmp = proj.withFrame { it.toBitmap(0.45f) } ?: return 0
         val p = Ocr.findShake(bmp)
         bmp.recycle()
-        return if (p != null && p[2] >= 2f) 2 else 0
+        if (p != null && p[2] >= 2f) return 2
+        if (!svc.simpleMode() && now() >= falseMiniUntil && proj.withFrame { Vision.miniActive(it) } == true) return 1
+        return 0
     }
 
     private fun castPoint(proj: FrameSource): FloatArray {
@@ -658,6 +660,25 @@ class Engine(private val svc: MacroService) {
         b.update(ArrayList(aiLog), r, bucket)
         val stepsN = aiLog.size
         aiLog.clear()
+        // the champion: the best brain (by catches in the last 20 attempts) is kept; if the brain gets clearly worse, go back to it
+        b.pushResult(caught)
+        var champNote = ""
+        val rate = b.rate20()
+        if (rate >= 0.0) {
+            val stamp = java.text.SimpleDateFormat("dd.MM HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            if (rate > b.bestRate + 1e-9) {
+                b.bestRate = rate
+                Macros.saveChampion(svc, id, b)
+                champNote = "новый чемпион: ловит " + Math.round(rate * 100) + "% за последние 20 попыток"
+            } else if (rate < b.bestRate - 0.25) {
+                val ch = Macros.loadChampion(svc, id)
+                if (ch != null) {
+                    b.copyFrom(ch)
+                    champNote = "стало хуже (" + Math.round(rate * 100) + "% против " + Math.round(b.bestRate * 100) + "% у чемпиона), вернул чемпиона"
+                    Macros.note(svc, id, "[чемпион] $stamp $champNote")
+                }
+            }
+        }
         Macros.saveBrain(svc, id, b)
         Macros.addTokens(svc, id, Math.round(r))
         svc.aiLast(r)
@@ -675,6 +696,7 @@ class Engine(private val svc: MacroService) {
         if (fvN > 0) sb.append(", рыба ~").append(String.format(java.util.Locale.US, "%.2f", fvSum / fvN)).append(" дорожки/с")
         if (betterNote > 0.0) sb.append(", молодец: быстрее обычного на ").append(Math.round(betterNote * 10)).append("%")
         if (trialNote.isNotEmpty()) sb.append(". Проба: ").append(trialNote)
+        if (champNote.isNotEmpty()) sb.append(". Чемпион: ").append(champNote)
         if (unseenPct > 25) sb.append(". Думаю: рыба часто пропадает (возможно, прячется внутри удочки), играю по догадке")
         if (attemptClicks > attemptSecs * 3.5) sb.append(". Думаю: слишком много переключений, нужно тыкать реже")
         if (!caught && attemptMaxProg < 0.3) sb.append(". Думаю: рыба убегала с самого начала, надо быстрее догонять")
@@ -762,6 +784,11 @@ class Engine(private val svc: MacroService) {
         var aiLast = false
         var aiSwitchT = t0
         var lastFxQ = false
+        var lastShakeCheck = t0
+        var confX = -1.0
+        var confT = 0L
+        var jumpCand = -1.0
+        var jumpN = 0
         if (aiB != null && aiLearning) {
             aiB.beginTrial(rnd)
             val tn = aiB.trialStartNote()
@@ -789,7 +816,7 @@ class Engine(private val svc: MacroService) {
             inactiveSince = 0L
             played = true
             val bars0 = obs.bars
-            val bars = if (bars0 != null && !bars0.fishSeen) {
+            var bars = if (bars0 != null && !bars0.fishSeen) {
                 val sx = proj.withFrame {
                     Vision.stickFish(it, bars0.center - bars0.half - 0.02 * proj.w, bars0.center + bars0.half + 0.02 * proj.w,
                         if (lastFish >= 0 && t - lastFishT < 1500) lastFish else bars0.center)
@@ -803,9 +830,43 @@ class Engine(private val svc: MacroService) {
                 }
                 if (sx >= 0 && inside && steady) Vision.Bars(bars0.center, bars0.half, sx, true, false) else bars0
             } else bars0
+            // a fish cannot teleport: a "fish" that jumps far away right after the real one was seen (a bird, an icon)
+            // is ignored unless it stays at the new place for several looks in a row
+            if (bars != null && bars.fishSeen && confX >= 0 && t - confT < 700 && Math.abs(bars.fishX - confX) > 0.15 * (trackR - trackL)) {
+                if (jumpCand >= 0 && Math.abs(bars.fishX - jumpCand) < 0.03 * proj.w) jumpN++ else {
+                    jumpCand = bars.fishX
+                    jumpN = 1
+                }
+                if (jumpN < 5) {
+                    bars = Vision.Bars(bars.center, bars.half, bars.fishX, false, false)
+                } else {
+                    confX = bars.fishX
+                    confT = t
+                    jumpN = 0
+                    jumpCand = -1.0
+                }
+            } else if (bars != null && bars.fishSeen) {
+                confX = bars.fishX
+                confT = t
+                jumpN = 0
+                jumpCand = -1.0
+            }
             if (bars != null) {
                 if (firstC.isNaN()) firstC = bars.center
                 if (Math.abs(bars.center - firstC) > 0.012 * proj.w) moved = true
+            }
+            if (t - t0 > 2500 && t - lastShakeCheck > 2500 && (bars == null || !bars.fishSeen || !moved)) {
+                // a "minigame" without a fish or movement while SHAKE is on the screen is a false alarm (a texture)
+                lastShakeCheck = t
+                val sb2 = proj.withFrame { it.toBitmap(0.45f) }
+                val sp = if (sb2 != null) Ocr.findShake(sb2) else null
+                sb2?.recycle()
+                if (sp != null && sp[2] >= 2f) {
+                    falseMiniUntil = now() + 8000
+                    svc.status("не мини-игра: на экране SHAKE")
+                    played = false
+                    break
+                }
             }
             if (!moved && t - t0 > 6000) {
                 // six seconds and the bar never moved, even though it was held: not a real minigame
@@ -1009,7 +1070,7 @@ class Engine(private val svc: MacroService) {
                     aiX = x
                     // the AI is a correction on top of the controller: the push of the net is added to the controller's logit
                     val zc = Math.log(pc / (1.0 - pc))
-                    val zAll = zc + aiB.forwardZ(x).coerceIn(-3.0, 3.0) // the correction can bend the controller, not overrule it completely
+                    val zAll = zc + aiB.forwardZ(x).coerceIn(-1.5, 1.5) // the correction can bend the controller, not overrule it completely
                     val pAll = 1.0 / (1.0 + Math.exp(-zAll))
                     aiP = if (aiLearning) Brain.clamp(pAll, 0.03, 0.97) else pAll
                     pulseF = aiP

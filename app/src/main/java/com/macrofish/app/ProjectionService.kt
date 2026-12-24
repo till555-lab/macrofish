@@ -101,7 +101,7 @@ class ProjectionService : Service(), FrameSource {
                 override fun onStop() {
                     release()
                     val svc = MacroService.instance
-                    if (svc != null) {
+                    if (svc != null && !svc.exited) {
                         svc.engine.stop()
                         svc.say("Запись экрана оборвалась. Нажми ▶ ВКЛЮЧИТЬ, чтобы разрешить её снова.")
                     }
